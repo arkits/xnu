@@ -792,6 +792,16 @@ vm_shared_region_create(
 				/* enforce 16KB alignment of VM map entries */
 				vm_map_pageshift = SIXTEENK_PAGE_SHIFT;
 			}
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+			/*
+			 * BCM2711 (Cortex-A72 has no 16 KiB granule): 64-bit user maps use
+			 * ARM64_USER_PAGE_SHIFT (load_machfile), and vm_map_enter refuses a
+			 * submap whose page shift differs from the task map's.
+			 */
+			if (is_64bit) {
+				vm_map_pageshift = ARM64_USER_PAGE_SHIFT;
+			}
+#endif
 #if __ARM_MIXED_PAGE_SIZE__
 			if (cputype == CPU_TYPE_ARM64 &&
 			    target_page_shift == FOURK_PAGE_SHIFT) {

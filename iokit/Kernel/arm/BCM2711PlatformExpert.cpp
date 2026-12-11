@@ -3,6 +3,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSData.h>
 #include <machine/machine_routines.h>
+#include "../MiniDrivers.h"
 
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
 
@@ -62,6 +63,19 @@ BCM2711PlatformExpert::start(IOService *provider)
 
 		const unsigned int max_cpus = ml_get_max_cpu_number() + 1;
 		ml_set_max_cpus(max_cpus);
+
+		/*
+		 * Stand-ins for Apple's closed kexts (from HakiOS): what the tvOS user
+		 * space looks for in the registry. IOMobileFramebuffer shows on the
+		 * loader's mailbox framebuffer (the video console's vinfo).
+		 */
+		MiniIOSurfaceStart(this);
+		MiniIOMobileFramebufferStart(this);
+		MiniAppleKeyStoreStart();
+		MiniIONetworkStackStart();
+		MiniFairPlayStart();
+		MiniIOHIDResourceStart();
+		MiniIOReportStart();
 	}
 	return result;
 }

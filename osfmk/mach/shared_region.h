@@ -94,7 +94,12 @@
  * "syscall to map cache into shared region failed" (KERN_INVALID_ADDRESS) left nothing to run.
  * A multiple of the 32 MiB a twig table nests on 16 KiB pages.
  */
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+/* tvOS 26 (AppleTV5,3) has a ~2 GiB arm64 cache: Apple's 6 GiB is plenty. */
+#define SHARED_REGION_SIZE_ARM64                0x180000000ULL
+#else
 #define SHARED_REGION_SIZE_ARM64                0x1C0000000ULL
+#endif
 #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
 #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
 #define SHARED_REGION_NESTING_MIN_ARM64         ?

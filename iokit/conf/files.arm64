@@ -14,3 +14,10 @@ iokit/Kernel/arm/BCM2712PlatformExpert.cpp			optional iokitcpp
 iokit/Kernel/arm/BCM2712CPU.cpp					optional iokitcpp
 iokit/Kernel/arm/BCM2712InterruptController.cpp			optional iokitcpp
 iokit/Kernel/arm/BCM2712Serial.cpp				optional iokitcpp
+iokit/Kernel/MiniIOSurface.cpp				optional iokitcpp
+iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
+iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
+iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
+iokit/Kernel/MiniFairPlay.cpp				optional iokitcpp
+iokit/Kernel/MiniIOHIDResource.cpp			optional iokitcpp
+iokit/Kernel/MiniIOReport.cpp				optional iokitcpp

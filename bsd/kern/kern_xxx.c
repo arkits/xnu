@@ -68,6 +68,10 @@
  */
 
 #include <sys/param.h>
+#if defined(__arm64__)
+#include <pexpert/arm64/board_config.h>
+#endif
+#include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/proc_internal.h>
@@ -149,6 +153,26 @@ reboot(struct proc *p, struct reboot_args *uap, __unused int32_t *retval)
 #if (DEVELOPMENT || DEBUG)
 skip_cred_check:
 #endif
+#endif
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	/*
+	 * Raspberry Pi bring-up: a tvOS daemon that finds no Secure Enclave
+	 * (keybagd: "REBOOTING INTO RECOVERY MODE") reboots the machine, and the
+	 * next boot does the same. Refuse user-space reboots and say who asked,
+	 * unless rpi_reboot=1. RB_PANIC still panics.
+	 */
+	if (!error && !(uap->opt & RB_PANIC)) {
+		static int allow = -1;
+		if (allow < 0 && !PE_parse_boot_argn("rpi_reboot", &allow, sizeof(allow))) {
+			allow = 0;
+		}
+		if (!allow) {
+			printf("reboot(0x%x) from %s[%d] refused (rpi_reboot=1 allows it)\n",
+			    uap->opt, p->p_comm, proc_getpid(p));
+			kfree_data(message, kPanicStringMaxLen);
+			return EPERM;
+		}
+	}
 #endif
 	if (!error) {
 		OSBitOrAtomic(P_REBOOT, &p->p_flag);  /* No more signals for this proc */
