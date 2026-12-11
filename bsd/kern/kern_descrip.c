@@ -4624,6 +4624,31 @@ dropboth:
 		break;
 	}
 
+#elif defined(ARM64_BOARD_CONFIG_BCM2711)
+	/*
+	 * No data protection on the Pi (no SEP, an HFS+ volume without cprotect), but tvOS's
+	 * containermanagerd gives up when it cannot set a directory's class ("setclass(4) ...
+	 * Inappropriate ioctl for device") and with it everything that needs a container. Every file
+	 * is class D, "no protection": setting a class is accepted and changes nothing.
+	 */
+	case F_GETPROTECTIONCLASS:
+	case F_SETPROTECTIONCLASS:
+		if (fp->f_type != DTYPE_VNODE) {
+			error = EBADF;
+			goto out;
+		}
+		proc_fdunlock(p);
+		if (uap->cmd == F_GETPROTECTIONCLASS) {
+			*retval = 4;            /* PROTECTION_CLASS_D */
+		}
+		error = 0;
+		goto outdrop;
+	case F_GETPROTECTIONLEVEL:
+	case F_GETDEFAULTPROTLEVEL:
+		proc_fdunlock(p);
+		*retval = 0;
+		error = 0;
+		goto outdrop;
 #endif /* CONFIG_PROTECT */
 
 	case F_MOVEDATAEXTENTS: {

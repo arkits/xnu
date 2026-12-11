@@ -3092,6 +3092,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	return result;
 }
 
+extern "C" void user_call_trace(const char *what);
+
 IOReturn
 IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArguments * args)
 {
@@ -3187,8 +3189,15 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
 		}
 		return kIOReturnSuccess;
+	case kFBMethodSwapCancel: {
+		static int traced;
+
+		if (traced++ < 4) {
+			user_call_trace("cancels a swap");
+		}
+		return kIOReturnSuccess;
+	}
 	case kFBMethodSwapSignal:
-	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
 	case kFBMethodRequestPowerChange:
 	case kFBMethodChangeFrameInfo:

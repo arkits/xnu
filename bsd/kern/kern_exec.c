@@ -7038,6 +7038,38 @@ static char exec_inject_conf[4096];
 SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
     "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+/*
+ * The Pi boots Apple's launchd directly, with no init of ours to set kern.exec_inject: its value
+ * comes from the boot-arg exec_inject= (commas for spaces), or else this default -- the tvOS
+ * fixes of userland/libtvpi in the daemons that need them. dyld drops a library that is not there.
+ */
+#define EXEC_INJECT_DEFAULT "/usr/local/lib/libtvpi.dylib containermanagerd backboardd"
+
+static void
+exec_inject_boot_default(void)
+{
+	static bool done;
+	char *c;
+
+	if (done) {
+		return;
+	}
+	done = true;
+	if (exec_inject_conf[0] != 0) {
+		return;
+	}
+	if (!PE_parse_boot_arg_str("exec_inject", exec_inject_conf, sizeof(exec_inject_conf))) {
+		strlcpy(exec_inject_conf, EXEC_INJECT_DEFAULT, sizeof(exec_inject_conf));
+	}
+	for (c = exec_inject_conf; *c != 0; c++) {
+		if (*c == ',') {
+			*c = ' ';
+		}
+	}
+}
+#endif
+
 static bool
 exec_inject_env(struct image_params *imgp, char *env, size_t size)
 {
@@ -7045,6 +7077,9 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
 	size_t namelen, used;
 	bool any = false;
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	exec_inject_boot_default();
+#endif
 	if (*p == 0 || imgp->ip_ndp == NULL) {
 		return false;
 	}

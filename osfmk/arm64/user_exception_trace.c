@@ -202,6 +202,47 @@ user_abort_trace(void)
 }
 
 /*
+ * The same, for a kernel service that wants to know who in user space asked it for something
+ * (MiniIOMobileFramebuffer: who cancels the window server's swaps).
+ */
+void user_call_trace(const char *what);
+
+void
+user_call_trace(const char *what)
+{
+	thread_t thread = current_thread();
+	task_t task = get_threadtask(thread);
+	const arm_saved_state_t *state = get_user_regs(thread);
+	struct proc *proc = get_bsdtask_info(task);
+	vm_shared_region_t region;
+	uint64_t frame[2], fp;
+	uint32_t slide = 0;
+
+	if (task == kernel_task || state == NULL || !is_saved_state64(state)) {
+		return;
+	}
+	region = vm_shared_region_get(task);
+	if (region != NULL) {
+		slide = region->sr_slide;
+		vm_shared_region_deallocate(region);
+	}
+	printf("usercall: %s[%d] %s, shared cache slide 0x%x; lr 0x%llx; called from:", proc ? proc_name_address(proc) : "?",
+	    proc ? proc_pid(proc) : -1, what, slide, (unsigned long long)get_saved_state_lr(state));
+	fp = (uint64_t)get_saved_state_fp(state);
+	for (int depth = 0; depth < 24 && plausible_user_address(fp) && (fp & 7) == 0; depth++) {
+		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+			break;
+		}
+		printf(" 0x%llx", (unsigned long long)frame[1]);
+		if (frame[0] <= fp) {
+			break;
+		}
+		fp = frame[0];
+	}
+	printf("\n");
+}
+
+/*
  * Boot-args ustacks=NAME ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot
  * (and then periodically) print where every thread of every process called NAME is -- pc, lr
  * and the return addresses up the stack. Shows what a daemon that "does nothing" waits for.
