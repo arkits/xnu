@@ -204,6 +204,9 @@
 #endif /* SKYWALK */
 
 #include <pexpert/pexpert.h>
+#if defined(__arm64__)
+#include <pexpert/arm64/board_config.h>
+#endif
 #include <machine/pal_routines.h>
 #include <console/video_console.h>
 
@@ -957,6 +960,16 @@ bsd_init(void)
 		require_rootauth = TRUE;
 #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+		/*
+		 * Raspberry Pi: the root is an ordinary writable HFS+ volume on the
+		 * SD card (rd=sd0). There is no sealed system volume to authenticate.
+		 */
+		if (require_rootauth) {
+			printf("bsd_init: BCM2711: skipping root volume authentication\n");
+			require_rootauth = FALSE;
+		}
+#endif
 		if (require_rootauth) {
 			/* enforce sealedness */
 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());

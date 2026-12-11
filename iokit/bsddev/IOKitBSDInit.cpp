@@ -26,6 +26,9 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 #include <IOKit/IOBSD.h>
+#if defined(__arm64__)
+#include <pexpert/arm64/board_config.h>
+#endif
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOCatalogue.h>
@@ -65,6 +68,9 @@ extern "C" {
 
 extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
 extern dev_t mdevlookup(int devid);
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+extern "C" dev_t bcm_sdhci_root_dev(void);
+#endif
 extern void mdevremoveall(void);
 extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
 extern void di_root_ramfile(IORegistryEntry * entry);
@@ -837,6 +843,21 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 			panic("IOFindBSDRoot: specified root memory device, %s, has not been configured", rdBootVar); /* Not there */
 		}
 	}
+
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	/* rd=sd0: root on the SD card through the bcm_sdhci block driver. */
+	if (strcmp(rdBootVar, "sd0") == 0) {
+		*root = bcm_sdhci_root_dev();
+		if (*root < 0) {
+			panic("IOFindBSDRoot: rd=sd0 but the SD card could not be initialised");
+		}
+		OSSafeReleaseNULL(matching);
+		strlcpy(rootName, "sd0", rootNameSize);
+		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
+		*oflags = 0;
+		goto iofrootx;
+	}
+#endif
 
 	if ((!matching) && rdBootVar[0]) {
 		// by BSD name

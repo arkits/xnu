@@ -1,0 +1,617 @@
+/*
+ * bcm_sdhci.c -- minimal SD card block device for the Raspberry Pi 4.
+ *
+ * Exposes the card behind a standard SDHCI controller as the BSD disk
+ * /dev/sd0 (block) and /dev/rsd0 (raw), so the root file system can live on
+ * the SD card (boot-arg rd=sd0) instead of a RAM disk.
+ *
+ * Programmed I/O only: the Pi's Arasan EMMC and QEMU's raspi4b model of it do
+ * not advertise SDMA, and PIO needs no cache maintenance or bounce buffers.
+ * All register accesses are 32-bit, which the BCM2835-family EMMC requires.
+ *
+ * Boot-args:
+ *   sdhci=0x...    controller physical base (default 0xFE300000, the EMMC
+ *                  controller QEMU's raspi4b wires the SD card to; a real
+ *                  Pi 4 uses EMMC2 at 0xFE340000)
+ *   sdclk=N        controller base clock in MHz when CAPABILITIES reports 0
+ */
+
+#include <pexpert/arm64/board_config.h>
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/buf.h>
+#include <sys/conf.h>
+#include <sys/disk.h>
+#include <sys/fcntl.h>
+#include <sys/proc.h>
+#include <sys/uio.h>
+#include <sys/errno.h>
+#include <miscfs/devfs/devfs.h>
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+/* Register offsets (all accessed as 32-bit words). */
+#define SD_ARG2         0x00
+#define SD_BLKSIZECNT   0x04    /* [15:0] block size, [31:16] block count */
+#define SD_ARG1         0x08
+#define SD_CMDTM        0x0C    /* [15:0] transfer mode, [31:16] command */
+#define SD_RESP0        0x10
+#define SD_RESP1        0x14
+#define SD_RESP2        0x18
+#define SD_RESP3        0x1C
+#define SD_DATA         0x20
+#define SD_STATUS       0x24    /* present state */
+#define SD_CONTROL0     0x28    /* host ctl, power ctl, block gap, wakeup */
+#define SD_CONTROL1     0x2C    /* clock ctl, timeout, software reset */
+#define SD_INTERRUPT    0x30    /* [15:0] normal, [31:16] error */
+#define SD_IRPT_MASK    0x34
+#define SD_IRPT_EN      0x38
+#define SD_CAPS         0x40
+
+#define ST_CMD_INHIBIT  (1u << 0)
+#define ST_DAT_INHIBIT  (1u << 1)
+#define ST_CARD_IN      (1u << 16)
+
+#define INT_CMD_DONE    (1u << 0)
+#define INT_DATA_DONE   (1u << 1)
+#define INT_WRITE_RDY   (1u << 4)
+#define INT_READ_RDY    (1u << 5)
+#define INT_ERROR       (1u << 15)
+#define INT_ERR_MASK    0xFFFF0000u
+
+#define C1_CLK_INTLEN   (1u << 0)
+#define C1_CLK_STABLE   (1u << 1)
+#define C1_CLK_EN       (1u << 2)
+#define C1_TOUNIT_MAX   (0xEu << 16)
+#define C1_SRST_HC      (1u << 24)
+#define C1_SRST_CMD     (1u << 25)
+#define C1_SRST_DATA    (1u << 26)
+
+/* Command register flags (bits [7:0] of the command half-word). */
+#define RSP_NONE        0x00
+#define RSP_136         0x09    /* 136-bit, CRC check */
+#define RSP_48          0x1A    /* 48-bit, CRC + index check */
+#define RSP_48_NOCRC    0x02    /* R3: no CRC, no index */
+#define RSP_48_BUSY     0x1B
+#define CMD_DATA        0x20
+
+/* Transfer mode bits. */
+#define TM_BLKCNT_EN    (1u << 1)
+#define TM_AUTO_CMD12   (1u << 2)
+#define TM_READ         (1u << 4)
+#define TM_MULTI        (1u << 5)
+
+#define SD_SECTOR       512u
+#define SD_MAX_CHUNK    128u    /* sectors per command */
+
+static vm_offset_t      sd_base;
+static int              sd_state;       /* 0 untried, 1 ready, -1 failed */
+static bool             sd_hc;          /* block addressed (SDHC/SDXC) */
+static uint32_t         sd_rca;
+static uint64_t         sd_sectors;     /* card size in 512-byte sectors */
+static uint32_t         sd_blksize = SD_SECTOR; /* size of a buf_blkno unit */
+static uint32_t         sd_base_mhz;
+static int              sd_bmajor = -1, sd_cmajor = -1;
+
+static LCK_GRP_DECLARE(sd_lck_grp, "bcm_sdhci");
+static LCK_MTX_DECLARE(sd_lock, &sd_lck_grp);
+
+static inline uint32_t
+rd(uint32_t off)
+{
+	return *(volatile uint32_t *)(sd_base + off);
+}
+
+static inline void
+wr(uint32_t off, uint32_t v)
+{
+	*(volatile uint32_t *)(sd_base + off) = v;
+}
+
+/* Spin until (reg & mask) == want, up to timeout_us. */
+static int
+sd_wait(uint32_t off, uint32_t mask, uint32_t want, uint32_t timeout_us)
+{
+	for (uint32_t t = 0; t < timeout_us; t += 10) {
+		if ((rd(off) & mask) == want) {
+			return 0;
+		}
+		delay(10);
+	}
+	return ETIMEDOUT;
+}
+
+static void
+sd_reset_lines(void)
+{
+	wr(SD_CONTROL1, rd(SD_CONTROL1) | C1_SRST_CMD | C1_SRST_DATA);
+	(void)sd_wait(SD_CONTROL1, C1_SRST_CMD | C1_SRST_DATA, 0, 100000);
+}
+
+/* Wait for any of the bits in `mask` (or an error) in the interrupt register. */
+static int
+sd_wait_int(uint32_t mask, uint32_t timeout_us)
+{
+	for (uint32_t t = 0; t < timeout_us; t += 2) {
+		uint32_t v = rd(SD_INTERRUPT);
+		if (v & (INT_ERROR | INT_ERR_MASK)) {
+			printf("sd0: controller error, interrupt 0x%08x\n", v);
+			wr(SD_INTERRUPT, v);
+			sd_reset_lines();
+			return EIO;
+		}
+		if (v & mask) {
+			wr(SD_INTERRUPT, v & mask);
+			return 0;
+		}
+		if (t > 200) {
+			delay(2);
+		}
+	}
+	printf("sd0: timeout waiting for interrupt 0x%x (status 0x%08x)\n",
+	    mask, rd(SD_STATUS));
+	sd_reset_lines();
+	return ETIMEDOUT;
+}
+
+static int
+sd_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t tm, uint32_t resp[4])
+{
+	uint32_t inhibit = ST_CMD_INHIBIT;
+	if ((flags & CMD_DATA) || flags == RSP_48_BUSY) {
+		inhibit |= ST_DAT_INHIBIT;
+	}
+	if (sd_wait(SD_STATUS, inhibit, 0, 1000000)) {
+		printf("sd0: CMD%u: lines busy (status 0x%08x)\n", idx, rd(SD_STATUS));
+		sd_reset_lines();
+		return EBUSY;
+	}
+	wr(SD_INTERRUPT, 0xFFFFFFFF);
+	wr(SD_ARG1, arg);
+	wr(SD_CMDTM, (((idx << 8) | flags) << 16) | tm);
+
+	int err = sd_wait_int(INT_CMD_DONE, 1000000);
+	if (err) {
+		if (idx != 8) { /* CMD8 is allowed to fail on v1 cards */
+			printf("sd0: CMD%u arg 0x%x failed (%d)\n", idx, arg, err);
+		}
+		return err;
+	}
+	if (resp) {
+		resp[0] = rd(SD_RESP0);
+		resp[1] = rd(SD_RESP1);
+		resp[2] = rd(SD_RESP2);
+		resp[3] = rd(SD_RESP3);
+	}
+	return 0;
+}
+
+static int
+sd_acmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t resp[4])
+{
+	int err = sd_cmd(55, sd_rca << 16, RSP_48, 0, NULL);
+	if (err) {
+		return err;
+	}
+	return sd_cmd(idx, arg, flags, 0, resp);
+}
+
+/* Program the SD clock to at most `khz`. */
+static int
+sd_set_clock(uint32_t khz)
+{
+	uint32_t c1 = rd(SD_CONTROL1);
+	c1 &= ~(C1_CLK_EN | C1_CLK_INTLEN | 0xFFC0u);
+	wr(SD_CONTROL1, c1);
+	delay(10);
+
+	uint32_t base_khz = sd_base_mhz * 1000;
+	uint32_t div = 0;       /* 10-bit: SDCLK = base / (2 * div), 0 = base */
+	if (base_khz > khz) {
+		div = (base_khz + 2 * khz - 1) / (2 * khz);
+		if (div > 0x3FF) {
+			div = 0x3FF;
+		}
+	}
+	c1 |= ((div & 0xFF) << 8) | (((div >> 8) & 0x3) << 6);
+	c1 |= C1_CLK_INTLEN | C1_TOUNIT_MAX;
+	wr(SD_CONTROL1, c1);
+	if (sd_wait(SD_CONTROL1, C1_CLK_STABLE, C1_CLK_STABLE, 100000)) {
+		printf("sd0: clock did not stabilise\n");
+		return ETIMEDOUT;
+	}
+	wr(SD_CONTROL1, rd(SD_CONTROL1) | C1_CLK_EN);
+	delay(1000);
+	return 0;
+}
+
+static int
+sd_card_init(void)
+{
+	uint32_t r[4];
+	uint64_t phys = 0xFE300000ULL;
+	uint32_t v;
+
+	if (PE_parse_boot_argn("sdhci", &phys, sizeof(phys))) {
+		printf("sd0: controller base overridden to 0x%llx\n", phys);
+	}
+	sd_base = ml_io_map((vm_offset_t)phys, 0x100);
+	if (!sd_base) {
+		return ENXIO;
+	}
+
+	wr(SD_CONTROL1, C1_SRST_HC);
+	if (sd_wait(SD_CONTROL1, C1_SRST_HC, 0, 100000)) {
+		printf("sd0: controller reset timed out\n");
+		return ETIMEDOUT;
+	}
+
+	v = rd(SD_CAPS);
+	sd_base_mhz = (v >> 8) & 0xFF;
+	if (PE_parse_boot_argn("sdclk", &sd_base_mhz, sizeof(sd_base_mhz)) || sd_base_mhz == 0) {
+		if (sd_base_mhz == 0) {
+			sd_base_mhz = 100;
+		}
+	}
+	printf("sd0: SDHCI at 0x%llx caps 0x%08x base clock %u MHz\n", phys, v, sd_base_mhz);
+
+	if (!(rd(SD_STATUS) & ST_CARD_IN)) {
+		printf("sd0: no card present (status 0x%08x)\n", rd(SD_STATUS));
+		return ENXIO;
+	}
+
+	/* 3.3V bus power on, 1-bit bus. */
+	wr(SD_CONTROL0, 0x0F00);
+	delay(2000);
+	wr(SD_IRPT_EN, 0);
+	wr(SD_IRPT_MASK, 0xFFFFFFFF);
+	wr(SD_INTERRUPT, 0xFFFFFFFF);
+
+	if (sd_set_clock(400)) {
+		return ETIMEDOUT;
+	}
+
+	(void)sd_cmd(0, 0, RSP_NONE, 0, NULL);
+	bool v2 = sd_cmd(8, 0x1AA, RSP_48, 0, r) == 0 && (r[0] & 0xFFF) == 0x1AA;
+
+	uint32_t ocr = 0;
+	for (int i = 0; i < 1000; i++) {
+		if (sd_acmd(41, (v2 ? 0x40000000u : 0) | 0x00FF8000u, RSP_48_NOCRC, r)) {
+			return EIO;
+		}
+		ocr = r[0];
+		if (ocr & 0x80000000u) {
+			break;
+		}
+		delay(1000);
+	}
+	if (!(ocr & 0x80000000u)) {
+		printf("sd0: card never left the busy state (OCR 0x%08x)\n", ocr);
+		return ETIMEDOUT;
+	}
+	sd_hc = (ocr & 0x40000000u) != 0;
+
+	if (sd_cmd(2, 0, RSP_136, 0, NULL) ||
+	    sd_cmd(3, 0, RSP_48, 0, r)) {
+		return EIO;
+	}
+	sd_rca = r[0] >> 16;
+
+	/*
+	 * CSD. The controller drops the CRC byte, so CSD bit n is response bit
+	 * (n - 8) of the 128-bit value r[3]:r[2]:r[1]:r[0].
+	 */
+	if (sd_cmd(9, sd_rca << 16, RSP_136, 0, r)) {
+		return EIO;
+	}
+	uint32_t csd_ver = (r[3] >> 22) & 0x3;
+	if (csd_ver == 1) {
+		uint64_t c_size = (r[1] >> 8) & 0x3FFFFF;       /* CSD [69:48] */
+		sd_sectors = (c_size + 1) * 1024;
+	} else {
+		uint32_t read_bl_len = (r[2] >> 8) & 0xF;      /* CSD [83:80] */
+		uint32_t c_size = ((r[2] & 0x3) << 10) | (r[1] >> 22); /* CSD [73:62] */
+		uint32_t c_mult = (r[1] >> 7) & 0x7;           /* CSD [49:47] */
+		uint64_t bytes = (uint64_t)(c_size + 1) << (c_mult + 2 + read_bl_len);
+		sd_sectors = bytes / SD_SECTOR;
+	}
+
+	if (sd_cmd(7, sd_rca << 16, RSP_48_BUSY, 0, NULL)) {
+		return EIO;
+	}
+	if (!sd_hc && sd_cmd(16, SD_SECTOR, RSP_48, 0, NULL)) {
+		return EIO;
+	}
+	/* 4-bit bus: ACMD6 then the host control data-width bit. */
+	if (sd_acmd(6, 2, RSP_48, NULL) == 0) {
+		wr(SD_CONTROL0, rd(SD_CONTROL0) | 0x2);
+	}
+	if (sd_set_clock(25000)) {
+		return ETIMEDOUT;
+	}
+
+	printf("sd0: %s card, RCA 0x%04x, %llu sectors (%llu MiB)\n",
+	    sd_hc ? "SDHC/SDXC" : "SDSC", sd_rca, sd_sectors,
+	    (sd_sectors * SD_SECTOR) >> 20);
+	return 0;
+}
+
+/* Transfer `count` sectors starting at `lba` using programmed I/O. */
+static int
+sd_xfer(bool is_read, uint64_t lba, uint32_t count, uint32_t *buf)
+{
+	while (count) {
+		uint32_t n = MIN(count, SD_MAX_CHUNK);
+		uint32_t addr = sd_hc ? (uint32_t)lba : (uint32_t)(lba * SD_SECTOR);
+		uint32_t tm = TM_BLKCNT_EN | (is_read ? TM_READ : 0);
+		uint32_t idx;
+
+		if (n > 1) {
+			tm |= TM_MULTI | TM_AUTO_CMD12;
+			idx = is_read ? 18 : 25;
+		} else {
+			idx = is_read ? 17 : 24;
+		}
+		wr(SD_BLKSIZECNT, (n << 16) | SD_SECTOR);
+		int err = sd_cmd(idx, addr, RSP_48 | CMD_DATA, tm, NULL);
+		if (err) {
+			return err;
+		}
+		for (uint32_t b = 0; b < n; b++) {
+			err = sd_wait_int(is_read ? INT_READ_RDY : INT_WRITE_RDY, 2000000);
+			if (err) {
+				printf("sd0: %s lba %llu block %u/%u failed\n",
+				    is_read ? "read" : "write", lba, b, n);
+				return err;
+			}
+			if (is_read) {
+				for (int w = 0; w < SD_SECTOR / 4; w++) {
+					*buf++ = rd(SD_DATA);
+				}
+			} else {
+				for (int w = 0; w < SD_SECTOR / 4; w++) {
+					wr(SD_DATA, *buf++);
+				}
+			}
+		}
+		err = sd_wait_int(INT_DATA_DONE, 2000000);
+		if (err) {
+			return err;
+		}
+		lba += n;
+		count -= n;
+	}
+	return 0;
+}
+
+static int
+sd_ensure_ready(void)
+{
+	int ret;
+	lck_mtx_lock(&sd_lock);
+	if (sd_state == 0) {
+		sd_state = sd_card_init() == 0 ? 1 : -1;
+	}
+	ret = sd_state == 1 ? 0 : ENXIO;
+	lck_mtx_unlock(&sd_lock);
+	return ret;
+}
+
+static void
+sd_strategy(buf_t bp)
+{
+	caddr_t vaddr;
+	int err = 0;
+
+	if (minor(buf_device(bp)) != 0 || sd_ensure_ready()) {
+		buf_seterror(bp, ENXIO);
+		buf_biodone(bp);
+		return;
+	}
+
+	uint64_t bytes = sd_sectors * SD_SECTOR;
+	uint64_t off = (uint64_t)buf_blkno(bp) * sd_blksize;
+	uint32_t count = buf_count(bp);
+
+	buf_setresid(bp, count);
+	if (off >= bytes) {
+		if (off != bytes) {
+			buf_seterror(bp, EINVAL);
+		}
+		buf_biodone(bp);
+		return;
+	}
+	if (off + count > bytes) {
+		count = (uint32_t)(bytes - off);
+	}
+	if ((off % SD_SECTOR) || (count % SD_SECTOR)) {
+		buf_seterror(bp, EINVAL);
+		buf_biodone(bp);
+		return;
+	}
+	if (buf_map(bp, &vaddr)) {
+		buf_seterror(bp, EIO);
+		buf_biodone(bp);
+		return;
+	}
+
+	bool is_read = (buf_flags(bp) & B_READ) != 0;
+	lck_mtx_lock(&sd_lock);
+	if (((uintptr_t)vaddr & 3) == 0) {
+		err = sd_xfer(is_read, off / SD_SECTOR, count / SD_SECTOR, (uint32_t *)(void *)vaddr);
+	} else {
+		/* Unaligned buffer: go a sector at a time through a bounce word buffer. */
+		uint32_t tmp[SD_SECTOR / 4];
+		for (uint32_t done = 0; done < count && !err; done += SD_SECTOR) {
+			if (!is_read) {
+				memcpy(tmp, vaddr + done, SD_SECTOR);
+			}
+			err = sd_xfer(is_read, (off + done) / SD_SECTOR, 1, tmp);
+			if (is_read && !err) {
+				memcpy(vaddr + done, tmp, SD_SECTOR);
+			}
+		}
+	}
+	lck_mtx_unlock(&sd_lock);
+	buf_unmap(bp);
+
+	if (err) {
+		buf_seterror(bp, EIO);
+	} else {
+		buf_setresid(bp, buf_count(bp) - count);
+	}
+	buf_biodone(bp);
+}
+
+static int
+sd_open(dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+{
+	if (minor(dev) != 0) {
+		return ENXIO;
+	}
+	return sd_ensure_ready();
+}
+
+static int
+sd_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+{
+	return 0;
+}
+
+static int
+sd_size(dev_t dev)
+{
+	if (minor(dev) != 0 || sd_ensure_ready()) {
+		return -1;
+	}
+	return (int)sd_blksize;
+}
+
+static int
+sd_ioctl(dev_t dev, u_long cmd, caddr_t data, int is_char)
+{
+	uint32_t *f = (uint32_t *)(void *)data;
+	uint64_t *o = (uint64_t *)(void *)data;
+
+	if (minor(dev) != 0 || sd_ensure_ready()) {
+		return ENXIO;
+	}
+	switch (cmd) {
+	case DKIOCGETMAXBLOCKCOUNTREAD:
+	case DKIOCGETMAXBLOCKCOUNTWRITE:
+		*o = 2048;
+		return 0;
+	case DKIOCGETMAXSEGMENTCOUNTREAD:
+	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+		*o = 32;
+		return 0;
+	case DKIOCGETBLOCKSIZE:
+	case DKIOCGETPHYSICALBLOCKSIZE:
+		*f = (cmd == DKIOCGETBLOCKSIZE) ? sd_blksize : SD_SECTOR;
+		return 0;
+	case DKIOCSETBLOCKSIZE:
+		if (is_char) {
+			return ENODEV;
+		}
+		if (*f < SD_SECTOR || (*f & (*f - 1))) {
+			return EINVAL;
+		}
+		sd_blksize = *f;
+		return 0;
+	case DKIOCISWRITABLE:
+		*f = 1;
+		return 0;
+	case DKIOCGETBLOCKCOUNT:
+		*o = (sd_sectors * SD_SECTOR) / sd_blksize;
+		return 0;
+	case DKIOCSYNCHRONIZE:
+	case DKIOCSYNCHRONIZECACHE:
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
+static int
+sd_bioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused proc_t p)
+{
+	return sd_ioctl(dev, cmd, data, 0);
+}
+
+static int
+sd_cioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused proc_t p)
+{
+	return sd_ioctl(dev, cmd, data, 1);
+}
+
+static int
+sd_rw(dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	return physio(sd_strategy, NULL, dev,
+	           uio_rw(uio) == UIO_READ ? B_READ : B_WRITE, minphys, uio, SD_SECTOR);
+}
+
+static const struct bdevsw sd_bdevsw = {
+	.d_open     = sd_open,
+	.d_close    = sd_close,
+	.d_strategy = sd_strategy,
+	.d_ioctl    = sd_bioctl,
+	.d_dump     = eno_dump,
+	.d_psize    = sd_size,
+	.d_type     = D_DISK,
+};
+
+static const struct cdevsw sd_cdevsw = {
+	.d_open       = sd_open,
+	.d_close      = sd_close,
+	.d_read       = sd_rw,
+	.d_write      = sd_rw,
+	.d_ioctl      = sd_cioctl,
+	.d_stop       = eno_stop,
+	.d_reset      = eno_reset,
+	.d_ttys       = NULL,
+	.d_select     = eno_select,
+	.d_mmap       = eno_mmap,
+	.d_strategy   = eno_strat,
+	.d_reserved_1 = eno_getc,
+	.d_reserved_2 = eno_putc,
+	.d_type       = D_DISK,
+};
+
+/*
+ * Called from IOFindBSDRoot for rd=sd0. Brings up the card, registers the
+ * device switch entries and devfs nodes, and returns the block dev_t, or -1.
+ */
+dev_t bcm_sdhci_root_dev(void);
+dev_t
+bcm_sdhci_root_dev(void)
+{
+	if (sd_bmajor < 0) {
+		if (sd_ensure_ready()) {
+			return -1;
+		}
+		sd_bmajor = bdevsw_add(-1, &sd_bdevsw);
+		if (sd_bmajor < 0) {
+			printf("sd0: bdevsw_add failed\n");
+			return -1;
+		}
+		sd_cmajor = cdevsw_add_with_bdev(-1, &sd_cdevsw, sd_bmajor);
+		if (sd_cmajor < 0) {
+			printf("sd0: cdevsw_add failed\n");
+			return -1;
+		}
+		devfs_make_node(makedev(sd_bmajor, 0), DEVFS_BLOCK,
+		    UID_ROOT, GID_OPERATOR, 0640, "sd0");
+		devfs_make_node(makedev(sd_cmajor, 0), DEVFS_CHAR,
+		    UID_ROOT, GID_OPERATOR, 0640, "rsd0");
+	}
+	return makedev(sd_bmajor, 0);
+}
+
+#endif /* ARM64_BOARD_CONFIG_BCM2711 */
