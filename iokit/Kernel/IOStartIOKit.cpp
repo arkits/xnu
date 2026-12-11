@@ -38,6 +38,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOKernelReporters.h>
 #include <IOKit/IOLib.h>
+#include <pexpert/arm64/board_config.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOKitDebug.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -76,6 +77,13 @@ IOKitInitializeTime( void )
 
 	t.tv_sec = 30;
 	t.tv_nsec = 0;
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	/*
+	 * The Pi has no RTC (the calendar starts at the epoch): waiting for one cost every boot 30 s, all
+	 * processors idle, and now and then the boot never woke from that wait at all (docs/TVOS-BRINGUP.md, 17).
+	 */
+	t.tv_sec = 0;
+#endif
 
 	IOService::waitForService(
 		IOService::resourceMatching("IORTC"), &t );

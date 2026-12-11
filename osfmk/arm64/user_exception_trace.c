@@ -243,7 +243,7 @@ user_call_trace(const char *what)
 }
 
 /*
- * Boot-args ustacks=NAME ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot
+ * Boot-args ustacks=NAME[,NAME...] ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot
  * (and then periodically) print where every thread of every process called NAME is -- pc, lr
  * and the return addresses up the stack. Shows what a daemon that "does nothing" waits for.
  * ustacks_now(NAME) does it at once: under QEMU, "qemu/touch.py stacks NAME" on the host.
@@ -262,7 +262,7 @@ extern lck_mtx_t tasks_threads_lock;
 #define USTACKS_MAX_THREADS 96
 #define USTACKS_MAX_FRAMES  14
 
-static char ustacks_name[32];
+static char ustacks_name[128];
 static uint32_t ustacks_every;
 static uint32_t ustacks_threads = USTACKS_MAX_THREADS;  /* boot-arg ustacks_threads=N: only the first N (1: the main thread) */
 /*
@@ -461,6 +461,27 @@ ustacks_top(void)
 	}
 }
 
+/* ustacks=NAME or NAME,NAME,...: whether a process is one of them */
+static bool
+ustacks_named(const char *name)
+{
+	const char *word = ustacks_name;
+
+	while (*word != 0) {
+		const char *end = strchr(word, ',');
+		size_t length = end != NULL ? (size_t)(end - word) : strlen(word);
+
+		if (length != 0 && strlen(name) == length && strncmp(name, word, length) == 0) {
+			return true;
+		}
+		if (end == NULL) {
+			break;
+		}
+		word = end + 1;
+	}
+	return false;
+}
+
 static void
 ustacks_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
@@ -476,7 +497,7 @@ ustacks_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	queue_iterate(&tasks, task, task_t, tasks) {
 		struct proc *proc = get_bsdtask_info(task);
 
-		if (count < 8 && proc != NULL && strncmp(proc_name_address(proc), ustacks_name, sizeof(ustacks_name)) == 0) {
+		if (count < 8 && proc != NULL && ustacks_named(proc_name_address(proc))) {
 			task_reference(task);
 			found[count++] = task;
 		}
