@@ -14434,6 +14434,16 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid, 
 	int error;
 
 	if (options & ~(FSOPT_NOFIRMLINKPATH | FSOPT_ISREALFSID)) {
+		extern const char *attr_trace_wanted(void);
+		extern void loader_log_line(const char *line);
+		const char *name = attr_trace_wanted();
+		char line[160];
+
+		if (name != NULL) {
+			snprintf(line, sizeof(line), "hakios: fsgetpath %s[%d] obj %#llx opt %#x -> EINVAL (options)\n",
+			    name, proc_selfpid(), objid, options);
+			loader_log_line(line);
+		}
 		return EINVAL;
 	}
 
@@ -14463,6 +14473,19 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid, 
 
 	*retval = (user_ssize_t)length; /* may be superseded by error */
 out:
+	{
+		/* hakios: boot-arg trace_attr (bsd/vfs/vfs_attrlist.c) */
+		extern const char *attr_trace_wanted(void);
+		extern void loader_log_line(const char *line);
+		const char *name = attr_trace_wanted();
+		char line[300];
+
+		if (name != NULL) {
+			snprintf(line, sizeof(line), "hakios: fsgetpath %s[%d] fsid %#x obj %#llx opt %#x -> %d [%s]\n",
+			    name, proc_selfpid(), fsid.val[0], objid, options, error, error == 0 ? realpath : "-");
+			loader_log_line(line);
+		}
+	}
 	kfree_data(realpath, bufsize);
 	return error;
 }

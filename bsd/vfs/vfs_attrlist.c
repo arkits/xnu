@@ -50,6 +50,7 @@
 #include <sys/xattr.h>
 #include <sys/fsevents.h>
 #include <kern/zalloc.h>
+#include <pexpert/pexpert.h>
 #include <miscfs/specfs/specdev.h>
 #include <security/audit/audit.h>
 
@@ -667,6 +668,14 @@ static struct getattrlist_attrtab getattrlistbulk_common_extended_tab[] = {
 	                         ATTR_VOL_ATTRIBUTES | ATTR_VOL_ENCODINGSUSED | \
 	                         ATTR_VOL_MOUNTEXTFLAGS)
 
+/*
+ * hakios: with ATTR_CMN_FULLPATH, which this layer builds for any filesystem (attrlist_build_path).
+ * Darwin 27's CoreServicesInternal reads the root volume's ATTR_VOL_ATTRIBUTES once and drops from
+ * every URL resource property's attribute group what the volume does not list as valid: without
+ * it the canonical path (NSURLCanonicalPathKey) was never asked for, LaunchServices could not make
+ * a node for any bundle and registered no application, and SpringBoard died of "Got nil for
+ * _systemAppInfo".
+ */
 #define VFS_DFLT_ATTR_CMN       (ATTR_CMN_NAME | ATTR_CMN_DEVID |  \
 	                         ATTR_CMN_FSID | ATTR_CMN_OBJTYPE |  \
 	                         ATTR_CMN_OBJTAG | ATTR_CMN_OBJID |  \
@@ -678,7 +687,7 @@ static struct getattrlist_attrtab getattrlistbulk_common_extended_tab[] = {
 	                         ATTR_CMN_USERACCESS | ATTR_CMN_FILEID | \
 	                         ATTR_CMN_PARENTID | ATTR_CMN_RETURNED_ATTRS | \
 	                         ATTR_CMN_DOCUMENT_ID | ATTR_CMN_GEN_COUNT | \
-	                         ATTR_CMN_DATA_PROTECT_FLAGS)
+	                         ATTR_CMN_DATA_PROTECT_FLAGS | ATTR_CMN_FULLPATH)
 
 #define VFS_DFLT_ATTR_CMN_EXT   (ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID |  \
 	                         ATTR_CMNEXT_NOFIRMLINKPATH | ATTR_CMNEXT_REALDEVID |  \
@@ -2846,6 +2855,61 @@ out:
 	return error;
 }
 
+/*
+ * hakios: boot-arg trace_attr=name[,name...] (p_comm) logs what such a process asks getattrlist,
+ * fgetattrlist and getattrlistbulk for and what it gets (common and extended-common attributes,
+ * options, the full path built for ATTR_CMN_FULLPATH): a newer userland asks for paths in ways this
+ * kernel may answer differently; fsgetpath too (bsd/vfs/vfs_syscalls.c). At most 300 lines a boot.
+ */
+const char *
+attr_trace_wanted(void)
+{
+	static char wanted[96];
+	static int parsed, lines;
+	const char *name;
+	proc_t p;
+
+	if (!parsed) {
+		parsed = 1;
+		if (!PE_parse_boot_arg_str("trace_attr", wanted, sizeof(wanted))) {
+			wanted[0] = '\0';
+		}
+	}
+	if (wanted[0] == '\0' || lines >= 300 || (p = current_proc()) == NULL) {
+		return NULL;
+	}
+	name = proc_best_name(p);
+	if (name == NULL || name[0] == '\0' || strnstr(wanted, name, sizeof(wanted)) == NULL) {
+		return NULL;
+	}
+	lines++;
+	return name;
+}
+
+static void
+attr_trace(vnode_t vp, struct attrlist *alp, uint64_t options, const struct _attrlist_buf *abp,
+    const char *fullpath, int error)
+{
+	extern void loader_log_line(const char *line);
+	const char *name, *vname;
+	char line[300];
+
+	/* what failed and what asked for a path; the rest would only fill the lines */
+	if (error == 0 && !(alp->commonattr & ATTR_CMN_FULLPATH) &&
+	    !(alp->forkattr & (ATTR_CMNEXT_RELPATH | ATTR_CMNEXT_NOFIRMLINKPATH))) {
+		return;
+	}
+	if ((name = attr_trace_wanted()) == NULL) {
+		return;
+	}
+	vname = vp != NULL && vp->v_name != NULL ? vp->v_name : "-";
+	snprintf(line, sizeof(line), "hakios: attr %s[%d] %s cmn %#x fork %#x opt %#llx -> %d got cmn %#x fork %#x path [%s]\n",
+	    name, proc_selfpid(), vname, alp->commonattr, alp->forkattr, options, error,
+	    error == 0 && abp != NULL ? abp->actual.commonattr : 0, error == 0 && abp != NULL ? abp->actual.forkattr : 0,
+	    fullpath != NULL ? fullpath : "-");
+	loader_log_line(line);
+}
+
 static errno_t
 vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
     uint64_t options, struct vnode_attr *vap, __unused void *fndesc,
@@ -3165,6 +3229,7 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
 	}
 
 out:
+	attr_trace(vp, alp, options, &ab, fullpathptr, error);
 	if (vname) {
 		vnode_putname(vname);
 	}
@@ -3513,6 +3578,9 @@ out:
 	}
 	kfree_type(struct vnode_attr, va);
 
+	if (error != 0) {
+		attr_trace(vp, alp, options, NULL, NULL, error);
+	}
 	VFS_DEBUG(ctx, vp, "ATTRLIST - returning %d", error);
 	return error;
 }

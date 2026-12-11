@@ -3157,8 +3157,7 @@ ubc_cs_blob_allocate(
 			Z_WAITOK | Z_ZERO,
 			VM_KERN_MEMORY_SECURITY);
 
-		assert(*blob_addr_p != 0);
-		kr = KERN_SUCCESS;
+		kr = *blob_addr_p != 0 ? KERN_SUCCESS : KERN_RESOURCE_SHORTAGE;
 	}
 
 	if (kr == KERN_SUCCESS) {
@@ -3954,6 +3953,28 @@ ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob)
 static void
 cs_blob_cleanup(struct cs_blob *blob)
 {
+	/*
+	 * hakios: an entitlements object that is no kernel address (seen with the whole Darwin 26 system
+	 * read from the phone's storage: 0x0031e7c000000000, 0x0014980000000000 -- the vnode laundry
+	 * reclaiming a vnode, osobject_release() on it a data abort): this kernel's AMFI stand-in never
+	 * sets one, so something wrote over the blob. Say so with what else the blob holds, and leave
+	 * it alone instead of releasing it, until whatever writes over it is found.
+	 */
+	if (blob->csb_entitlements != NULL &&
+	    ((uintptr_t)blob->csb_entitlements >> 40) != ((uintptr_t)VM_MIN_KERNEL_ADDRESS >> 40)) {
+		extern void loader_log_line(const char *line);
+		static unsigned said;
+		char line[200];
+
+		if (said++ < 8) {
+			snprintf(line, sizeof(line), "hakios: crash cs_blob %p: entitlements %p (no kernel address), "
+			    "mem %p size %lu teamid %p flags %#x cpu %d\n", blob, blob->csb_entitlements,
+			    blob->csb_mem_kaddr, (unsigned long)blob->csb_mem_size, blob->csb_teamid, blob->csb_flags,
+			    cpu_number());
+			loader_log_line(line);
+		}
+		blob->csb_entitlements = NULL;
+	}
 	if (blob->csb_entitlements != NULL) {
 		amfi->OSEntitlements_invalidate(blob->csb_entitlements);
 		osobject_release(blob->csb_entitlements);

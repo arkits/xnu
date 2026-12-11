@@ -180,6 +180,53 @@
 
 #if CONFIG_MEMORYSTATUS
 #include <sys/kern_memorystatus.h>
+#include "memory_floor.h"
+
+/* the floor under the memory limits of a few of the system's daemons (memory_floor.h), boot-arg memfloor=MB */
+static TUNABLE(uint32_t, memory_floor_mb, "memfloor", MEMORY_FLOOR_DEFAULT_MB);
+
+static const char *
+memory_floor_name(proc_t p)
+{
+	return p->p_name[0] != 0 ? p->p_name : p->p_comm;
+}
+
+/* the limits launchd gives with the spawn of one of them */
+static void
+memory_floor_given(proc_t p, int32_t *active, int32_t *inactive)
+{
+	int32_t active_was = *active, inactive_was = *inactive;
+
+	if (memory_floor_raise(memory_floor_name(p), (int32_t)memory_floor_mb, active, inactive)) {
+		printf("memfloor: %s[%d]: its limits, %d MB active and %d MB inactive, raised to %d and %d MB\n",
+		    memory_floor_name(p), proc_getpid(p), active_was, inactive_was, *active, *inactive);
+	}
+}
+
+/*
+ * the limits a process keeps when it becomes one of them by an exec -- xpcproxy, which launchd spawned with the
+ * daemon's limits, and which then becomes the daemon
+ */
+static void
+memory_floor_kept(proc_t p)
+{
+	int32_t active = p->p_memstat_memlimit_active, inactive = p->p_memstat_memlimit_inactive;
+	int32_t active_was = active, inactive_was = inactive;
+	memlimit_options_t options = MEMLIMIT_OPTIONS_NONE;
+
+	if (!memory_floor_raise(memory_floor_name(p), (int32_t)memory_floor_mb, &active, &inactive)) {
+		return;
+	}
+	if (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_ACTIVE_FATAL) {
+		options |= MEMLIMIT_ACTIVE_FATAL;
+	}
+	if (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_INACTIVE_FATAL) {
+		options |= MEMLIMIT_INACTIVE_FATAL;
+	}
+	memorystatus_set_memlimits(p, active, inactive, options);
+	printf("memfloor: %s[%d]: the limits it came with, %d MB active and %d MB inactive, raised to %d and %d MB\n",
+	    memory_floor_name(p), proc_getpid(p), active_was, inactive_was, active, inactive);
+}
 #endif
 
 #include <IOKit/IOBSD.h>
@@ -1921,6 +1968,29 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
  *		activators should not be given the opportunity to attempt
  *		to activate the image.
  */
+/* Bring-up aid: with boot-arg systrace set, say which stage of an exec refused the image. */
+extern void loader_log_line(const char *line);
+static TUNABLE(uint32_t, exec_trace, "systrace", 0);
+
+/*
+ * The failed execs and spawns written to the loader's log without systrace: the first 100 of a boot. Any program
+ * can fail as many as it likes, with a path of its own choosing, and the log is a ring the rest of the boot shares.
+ */
+static bool
+exec_failure_logged(void)
+{
+	static uint32_t lines;
+
+	if (exec_trace) {
+		return true;
+	}
+	if (lines >= 100) {
+		return false;
+	}
+	lines++;
+	return true;
+}
+
 static int
 exec_mach_imgact(struct image_params *imgp)
 {
@@ -2080,6 +2150,9 @@ grade:
 	 * Actually load the image file we previously decided to load.
 	 */
 	lret = load_machfile(imgp, mach_header, thread, &map, &load_result);
+	if (lret != LOAD_SUCCESS && exec_trace) {
+		printf("exectrace: %s: load_machfile failed: %d\n", imgp->ip_ndp->ni_cnd.cn_pnbuf, lret);
+	}
 	if (lret != LOAD_SUCCESS) {
 		error = load_return_to_errno(lret);
 
@@ -2990,11 +3063,36 @@ exec_activate_image(struct image_params *imgp)
 
 	ndp = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 
+	/*
+	 * Boot-arg exec_swap=NAME:PATH: a program of that file name is run from PATH instead -- for a job whose
+	 * definition is on the system image (BlueTool: Apple's knows no Qualcomm chip, "result 10", run w83o2; ours,
+	 * /hakios/bin/bluetool, answers for the chip the kernel brought up)
+	 */
+	{
+		static char swap[128];
+		static int swap_read;
+		const char *colon, *base;
+
+		if (!swap_read) {
+			swap_read = 1;
+			(void)PE_parse_boot_arg_str("exec_swap", swap, sizeof(swap));
+		}
+		colon = swap[0] != 0 ? strchr(swap, ':') : NULL;
+		base = strrchr(excpath, '/');
+		base = base != NULL ? base + 1 : excpath;
+		if (colon != NULL && strlen(base) == (size_t)(colon - swap) && strncmp(base, swap, (size_t)(colon - swap)) == 0) {
+			printf("exec: %s run from %s (exec_swap)\n", excpath, colon + 1);
+			excpath = colon + 1;
+		}
+	}
 	NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
 	    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
 
 again:
 	error = namei(ndp);
+	if (error && error != ENOENT && exec_failure_logged()) {
+		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: exec lookup of %s: error %d (uid %d)\n", imgp->ip_strings, error, kauth_getuid()); loader_log_line(hk_line); }
+	}
 	if (error) {
 		if (error == ERESTART) {
 			error = EINTR;
@@ -3024,6 +3122,9 @@ again:
 	}
 
 	error = exec_check_permissions(imgp);
+	if (error && exec_trace) {
+		printf("exectrace: %s: exec_check_permissions failed: %d\n", imgp->ip_ndp->ni_cnd.cn_pnbuf, error);
+	}
 	if (error) {
 		goto bad;
 	}
@@ -3524,6 +3625,57 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
 
 
 /*
+ * Bring-up aid, boot-arg applog=1: what applications and other programs started without a
+ * terminal say is worth reading here. Their standard output and error, which launchd opens on
+ * /dev/null, go to the console instead (that shows NSLog and the "Terminating app due to
+ * uncaught exception" kind of message). With applog=2 every program also gets
+ * OS_ACTIVITY_DT_MODE in its environment, which makes os_log write to standard error as well:
+ * everything any program logs, and a much slower system. applog_name=NAME[,NAME...], alone
+ * (it implies applog=1) does that for the programs whose file names begin with one of the NAMEs,
+ * which is how to read what one application extension has to say (launchd starts those for
+ * whoever asks, so there is no job description of ours to put the variable in).
+ */
+static TUNABLE(uint32_t, exec_applog, "applog", 0);
+static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
+
+static bool
+exec_applog_oslog(struct image_params *imgp)
+{
+	const char *name, *p = exec_applog_name;
+
+	if (exec_applog >= 2) {
+		return true;
+	}
+	if (*p == 0 || imgp->ip_ndp == NULL) {
+		return false;
+	}
+	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
+	while (*p != 0) {
+		const char *word = p;
+
+		while (*p != 0 && *p != ',') {
+			p++;
+		}
+		if (p != word && (size_t)(p - word) <= imgp->ip_ndp->ni_cnd.cn_namelen && strncmp(word, name, (size_t)(p - word)) == 0) {
+			return true;
+		}
+		if (*p == ',') {
+			p++;
+		}
+	}
+	return false;
+}
+
+static const char *
+exec_applog_path(int fd, const char *path)
+{
+	if ((exec_applog || exec_applog_name[0] != 0) && (fd == 1 || fd == 2) && strcmp(path, "/dev/null") == 0) {
+		return "/dev/console";
+	}
+	return path;
+}
+
+/*
  * exec_handle_file_actions
  *
  * Description:	Go through the _posix_file_actions_t contents applying the
@@ -3593,7 +3745,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
 			AUDIT_SUBCALL_ENTER(OPEN, p, uthread);
 
 			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
-			    CAST_USER_ADDR_T(psfa->psfaa_openargs.psfao_path),
+			    CAST_USER_ADDR_T(exec_applog_path(psfa->psfaa_filedes, psfa->psfaa_openargs.psfao_path)),
 			    imgp->ip_vfs_context);
 
 			error = open1(imgp->ip_vfs_context, ndp,
@@ -3969,6 +4121,21 @@ spawn_coalitions_release_all(coalition_t coal[COALITION_NUM_TYPES])
 #endif
 
 #if CONFIG_PERSONAS
+/* hakios: a group the credential has already: its real, effective or saved group, or one of its list */
+static bool
+spawn_persona_gid_held(posix_cred_t pcred, gid_t gid)
+{
+	if (gid == pcred->cr_rgid || gid == pcred->cr_svgid) {
+		return true;
+	}
+	for (unsigned i = 0; i < pcred->cr_ngroups && i < NGROUPS; i++) {
+		if (pcred->cr_groups[i] == gid) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static int
 spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
 {
@@ -3976,10 +4143,12 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
 	struct persona *persona = NULL;
 	kauth_cred_t mycred = kauth_cred_get();
 
-	if (!IOCurrentTaskHasEntitlement( PERSONA_MGMT_ENTITLEMENT)) {
-		return EPERM;
-	}
-
+	/*
+	 * hakios: do not require PERSONA_MGMT_ENTITLEMENT -- nothing is signed here and AMFI is a
+	 * stub, so no task carries it, yet ordinary programs (and package managers like Sileo, which
+	 * becomes root by spawning into persona 99) depend on persona spawns.  The uid/gid-0 check
+	 * below still keeps a non-root caller from gaining root this way.
+	 */
 	if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
 		if (px_persona->pspi_ngroups > NGROUPS_MAX) {
 			return EINVAL;
@@ -3987,17 +4156,67 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
 	}
 
 	persona = persona_lookup(px_persona->pspi_id);
-	if (!persona) {
-		return ESRCH;
-	}
+	/* hakios: no personas exist in this port; a missing one is not an error (see spawn_persona_adopt) */
+
+	/*
+	 * hakios: the checks below are for a caller that is neither root nor entitled to manage personas -- the
+	 * entitlement Apple's own check (above, taken out) asked of every persona spawn. Sileo
+	 * (com.apple.private.persona-mgmt) runs mkdir, chown, chmod, mv, apt and dpkg as root this way from its own
+	 * uid 501; refused (EPERM at the start of posix_spawn), no package was ever moved into apt's archives or
+	 * installed and its queue said "Queued" for ever. miniamfi reads a process's entitlements from its
+	 * signature, so an application without this one is still refused.
+	 */
+	const bool may_manage = kauth_cred_issuser(mycred) || IOCurrentTaskHasEntitlement(PERSONA_MGMT_ENTITLEMENT);
 
 	// non-root process should not be allowed to set persona with uid/gid 0
-	if (!kauth_cred_issuser(mycred) &&
+	if (!may_manage &&
 	    (px_persona->pspi_uid == 0 || px_persona->pspi_gid == 0)) {
 		error = EPERM;
 	}
+	/*
+	 * hakios: nor with group 0 among its groups, or a group membership uid of 0: with the entitlement check gone that
+	 * was the way left round the check above (wheel's files, root's group list)
+	 */
+	if (!may_manage && (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS)) {
+		if (px_persona->pspi_gmuid == 0) {
+			error = EPERM;
+		}
+		for (unsigned i = 0; i < px_persona->pspi_ngroups && i < NGROUPS_MAX; i++) {
+			if (px_persona->pspi_groups[i] == 0) {
+				error = EPERM;
+			}
+		}
+	}
+	/*
+	 * hakios: and no identity it has not got, as setuid(), setgid() and setgroups() keep it: any other uid, gid,
+	 * group or group-membership uid is somebody else's (a daemon's files, its processes to signal, operator's disks)
+	 */
+	if (!may_manage) {
+		posix_cred_t pcred = posix_cred_get(mycred);
 
-	persona_put(persona);
+		if ((px_persona->pspi_flags & POSIX_SPAWN_PERSONA_UID) && px_persona->pspi_uid != pcred->cr_ruid &&
+		    px_persona->pspi_uid != pcred->cr_uid && px_persona->pspi_uid != pcred->cr_svuid) {
+			error = EPERM;
+		}
+		if ((px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GID) && !spawn_persona_gid_held(pcred, px_persona->pspi_gid)) {
+			error = EPERM;
+		}
+		if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
+			if (px_persona->pspi_gmuid != KAUTH_UID_NONE && px_persona->pspi_gmuid != pcred->cr_gmuid &&
+			    px_persona->pspi_gmuid != pcred->cr_ruid && px_persona->pspi_gmuid != pcred->cr_uid) {
+				error = EPERM;
+			}
+			for (unsigned i = 0; i < px_persona->pspi_ngroups && i < NGROUPS_MAX; i++) {
+				if (!spawn_persona_gid_held(pcred, px_persona->pspi_groups[i])) {
+					error = EPERM;
+				}
+			}
+		}
+	}
+
+	if (persona) {
+		persona_put(persona);
+	}
 	return error;
 }
 
@@ -4044,7 +4263,36 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
 	 */
 	persona = persona_lookup(px_persona->pspi_id);
 	if (!persona) {
-		return ESRCH;
+		/*
+		 * hakios: no personas exist in this port, so persona_lookup() fails for everyone.
+		 * What a caller asking for a persona actually wants is its credential (uid/gid/groups),
+		 * not the persona object -- so apply that credential directly to the process instead of
+		 * failing the spawn with ESRCH (which left callers such as a package manager waiting
+		 * forever for a child that was never started).
+		 *
+		 * The count of processes per real uid follows the credential, as persona_proc_adopt()
+		 * and setuid() keep it: fork1() counted the new process under the parent's uid
+		 * (mobile's), and its exit takes it off under the one it has then (root's). Without
+		 * that, every program a package manager runs as root takes one away from root's count
+		 * that was never given, and a few dozen of them (Sileo's mv, cp, rm, apt, dpkg) bring it
+		 * to nothing: the next of root's processes to exit panics the kernel ("chgproccnt: lost
+		 * user"), as it did on iOS 16.5.
+		 */
+		__block uid_t old_ruid = KAUTH_UID_NONE;
+		__block uid_t new_ruid = KAUTH_UID_NONE;
+		bool changed = kauth_cred_proc_update(p, PROC_SETTOKEN_SETUGID,
+		    ^bool (kauth_cred_t parent, kauth_cred_t model) {
+			bool did = kauth_cred_model_setpersona(model, px_persona);
+
+			old_ruid = posix_cred_get(parent)->cr_ruid;
+			new_ruid = posix_cred_get(model)->cr_ruid;
+			return did;
+		});
+		if (changed && old_ruid != new_ruid && old_ruid != KAUTH_UID_NONE && new_ruid != KAUTH_UID_NONE) {
+			(void)chgproccnt(new_ruid, 1);
+			(void)chgproccnt(old_ruid, -1);
+		}
+		return 0;
 	}
 
 	return persona_proc_adopt(p, persona,
@@ -4339,6 +4587,7 @@ int
 posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
 {
 	proc_t p = ap;
+	int hk_stage = 0;       /* hakios: which step a failed spawn stopped at (see bad:) */
 	user_addr_t pid = uap->pid;
 	int ival[2];            /* dummy retval for setpgid() */
 	char *subsystem_root_path = NULL;
@@ -4457,6 +4706,28 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
 
 			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
 				goto bad;
+			}
+			/*
+			 * hakios: Darwin 27's libsystem_kernel puts 8 bytes of new fields after psa_sec_flags
+			 * (a uint32_t at 0xac, a byte at 0xb0) and passes attr_size 0x100, not this kernel's
+			 * 0xf8. The fields after them sit 8 bytes further on: crash count and throttle timeout
+			 * at 0xb4, kqworkloop soft and hard limits at 0xbc, conclave memory limit at 0xc4
+			 * (posix_spawnattr_set_crash_count_np / _set_kqworklooplimit_ext /
+			 * _set_conclavememlimit_ext of 24B119). Read as this kernel's layout, launchd's crash
+			 * count became a kqworkloop limit and logd was killed at its second workloop, over and
+			 * over. The two new fields mean nothing to this kernel and are not kept.
+			 */
+			if (px_args.attr_size == PSA_DARWIN27_SIZE && IS_64BIT_PROCESS(p)) {
+				uint32_t tail[5];
+
+				if ((error = copyin(px_args.attrp + PSA_DARWIN27_TAIL, tail, sizeof(tail))) != 0) {
+					goto bad;
+				}
+				px_sa.psa_crash_count = tail[0];
+				px_sa.psa_throttle_timeout = tail[1];
+				px_sa.psa_kqworkloop_soft_limit = tail[2];
+				px_sa.psa_kqworkloop_hard_limit = tail[3];
+				px_sa.psa_conclave_mem_limit = tail[4];
 			}
 
 			imgp->ip_px_sa = &px_sa;
@@ -4897,6 +5168,7 @@ do_fork1:
 		struct kaudit_record *save_uu_ar = uthread->uu_ar;
 		uthread->uu_ar = NULL;
 #endif
+		hk_stage = 1;
 		error = exec_handle_file_actions(imgp,
 		    imgp->ip_px_sa != NULL ? px_sa.psa_flags : 0);
 #if CONFIG_AUDIT
@@ -4918,6 +5190,7 @@ do_fork1:
 		struct kaudit_record *save_uu_ar = uthread->uu_ar;
 		uthread->uu_ar = NULL;
 #endif
+		hk_stage = 2;
 		error = exec_handle_port_actions(imgp, &port_actions);
 #if CONFIG_AUDIT
 		/* Restore the AUE_POSIX_SPAWN audit record. */
@@ -4959,6 +5232,7 @@ do_fork1:
 				goto bad;
 			}
 
+			hk_stage = 3;
 			error = spawn_posix_cred_adopt(p, imgp->ip_px_pcred_info);
 			if (error != 0) {
 				goto bad;
@@ -4980,6 +5254,7 @@ do_fork1:
 			 * to ensure that the new persona has access to the image/file
 			 * being executed.
 			 */
+			hk_stage = 4;
 			error = spawn_persona_adopt(p, imgp->ip_px_persona);
 			if (error != 0) {
 				goto bad;
@@ -5058,6 +5333,7 @@ do_fork1:
 
 #if MAC_SPAWN   /* XXX */
 	if (uap->mac_p != USER_ADDR_NULL) {
+		hk_stage = 5;
 		error = mac_execve_enter(uap->mac_p, imgp);
 		if (error) {
 			goto bad;
@@ -5069,6 +5345,7 @@ do_fork1:
 	 * Warning: If activation failed after point of no return, it returns error
 	 * as 0 and pretends the call succeeded.
 	 */
+	hk_stage = 6;
 	error = exec_activate_image(imgp);
 #if defined(HAS_APPLE_PAC)
 	const uint8_t disable_user_jop = imgp->ip_flags & IMGPF_NOJOP ? TRUE : FALSE;
@@ -5225,6 +5502,10 @@ bad_px_sa:
 	}
 
 bad:
+	if ((error == EACCES || error == EPERM) && exec_failure_logged()) {
+		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: posix_spawn %s: error %d at stage %d (uid %d)\n",
+		    imgp && imgp->ip_strings ? imgp->ip_strings : "?", error, hk_stage, kauth_getuid()); loader_log_line(hk_line); }
+	}
 
 	if (error == 0) {
 		/* reset delay idle sleep status if set */
@@ -5288,6 +5569,7 @@ bad:
 
 		/* Set task exception ports now that we can check entitlements */
 		if (imgp->ip_px_spa != NULL) {
+			hk_stage = 7;
 			error = exec_handle_exception_port_actions(imgp, &port_actions);
 		}
 
@@ -5331,8 +5613,11 @@ bad:
 				memlimit_options &= ~MEMLIMIT_INACTIVE_FATAL;
 				memlimit_active = -1;
 			}
+			memory_floor_given(p, &memlimit_active, &memlimit_inactive);
 			memorystatus_set_memlimits(p, memlimit_active, memlimit_inactive,
 			    memlimit_options);
+		} else {
+			memory_floor_kept(p);
 		}
 
 		/* Has jetsam relaunch behavior? */
@@ -5364,6 +5649,7 @@ bad:
 			task_set_thread_limit(new_task, (uint16_t)px_sa.psa_thread_limit);
 		}
 		if (error == 0 && imgp->ip_px_sa != NULL && px_sa.psa_conclave_mem_limit > 0) {
+			hk_stage = 8;
 			error = task_set_conclave_mem_limit_internal(new_task, px_sa.psa_conclave_mem_limit);
 		}
 
@@ -5417,6 +5703,7 @@ bad:
 		 * exec_activate_image because task_bank_init checks entitlements that
 		 * aren't loaded until subsequent calls (including exec_resettextvp).
 		 */
+		hk_stage = 9;
 		error = proc_transstart(p, 0, 0);
 
 		if (error == 0) {
@@ -5479,6 +5766,7 @@ bad:
 	if (error == 0 && imgp->ip_px_sa != NULL) {
 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
 
+		hk_stage = 10;
 		error = exec_handle_spawnattr_policy(p, imgp->ip_new_thread, psa->psa_apptype, psa->psa_qos_clamp,
 		    psa->psa_darwin_role, &port_actions);
 	}
@@ -5543,6 +5831,7 @@ bad:
 	 * fire.
 	 */
 	if (error == 0) {
+		hk_stage = 12;
 		error = process_signature(p, imgp);
 
 		/*
@@ -5771,6 +6060,9 @@ bad:
 #endif
 
 	assert(spawn_no_exec || exec_failure_reason == NULL);
+	if ((error == EACCES || error == EPERM) && exec_failure_logged()) {
+		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: posix_spawn returns %d, last stage %d (uid %d)\n", error, hk_stage, kauth_getuid()); loader_log_line(hk_line); }
+	}
 	return error;
 }
 
@@ -6730,15 +7022,144 @@ bad:
  * Note:	The argument and environment vectors are user space pointers
  *		to arrays of user space pointers.
  */
+/*
+ * Bring-up aid: the sysctl kern.exec_inject holds "LIBRARY NAME NAME ..."; every program
+ * whose file name is one of the NAMEs is started with DYLD_INSERT_LIBRARIES=LIBRARY in its
+ * environment, so that dyld loads our library into it. Several such groups may follow each
+ * other, separated by ";". A program named in more than one group gets every one of those
+ * libraries, joined with ":" in the one DYLD_INSERT_LIBRARIES, so SpringBoard can carry both
+ * our window-server library and the tweak loader. launchd refuses to pass DYLD_ variables
+ * from a job description, which is why the kernel adds this one. Set once by our init (from
+ * etc/inject.conf) before it hands over to launchd. 4 KB, as init reads it: at 512 bytes a longer
+ * file was refused whole (EINVAL), no library went into any program, and without the backlight one
+ * SpringBoard died over and over.
+ */
+static char exec_inject_conf[4096];
+SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
+    "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
+
+static bool
+exec_inject_env(struct image_params *imgp, char *env, size_t size)
+{
+	const char *name, *p = exec_inject_conf;
+	size_t namelen, used;
+	bool any = false;
+
+	if (*p == 0 || imgp->ip_ndp == NULL) {
+		return false;
+	}
+	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
+	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
+	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
+	while (*p != 0) {
+		const char *library;
+		size_t liblen;
+		bool matched = false;
+
+		while (*p == ' ' || *p == ';') {
+			p++;
+		}
+		library = p;
+		while (*p != 0 && *p != ' ' && *p != ';') {
+			p++;
+		}
+		liblen = (size_t)(p - library);
+		while (*p == ' ') {
+			const char *word = ++p;
+
+			while (*p != 0 && *p != ' ' && *p != ';') {
+				p++;
+			}
+			if (!matched && (size_t)(p - word) == namelen && namelen != 0 && liblen != 0 &&
+			    strncmp(word, name, namelen) == 0) {
+				matched = true;         /* this group names this program; its library is added once */
+			}
+		}
+		if (matched && liblen != 0 && used + 1 + liblen < size) {
+			if (any) {
+				env[used++] = ':';      /* dyld takes several libraries separated by ":" */
+			}
+			memcpy(env + used, library, liblen);
+			used += liblen;
+			env[used] = 0;
+			any = true;
+		}
+	}
+	return any;
+}
+
+/*
+ * Boot-arg exec_deny=NAME[,NAME...] (default "PerfPowerServices"): programs of those file names are not started
+ * (EPERM). Darwin 26's power log spun one core at 100 % from boot to the end of every run, saying nothing, with the cores at
+ * 102-105 C; launchd starts it on demand for a Mach service, from a definition outside the image's job list (g2k48), so it
+ * is refused here. exec_deny= (empty): nothing refused.
+ */
+static TUNABLE_STR(exec_deny_names, 128, "exec_deny", "PerfPowerServices");
+
+static bool
+exec_denied(struct image_params *imgp)
+{
+	const char *name, *p = exec_deny_names;
+	size_t namelen;
+
+	if (imgp->ip_ndp == NULL) {
+		return false;
+	}
+	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
+	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
+	/* Boot-arg exec_log=NAME: the whole path each program of that file name is started from (which binary runs) */
+	{
+		static char log_name[32];
+		static int log_read;
+		static uint32_t logged;
+
+		if (!log_read) {
+			log_read = 1;
+			(void)PE_parse_boot_arg_str("exec_log", log_name, sizeof(log_name));
+		}
+		if (log_name[0] != 0 && strlen(log_name) == namelen && strncmp(log_name, name, namelen) == 0 && logged++ < 16) {
+			printf("exec: %s started from %s\n", log_name,
+			    imgp->ip_ndp->ni_cnd.cn_pnbuf != NULL ? imgp->ip_ndp->ni_cnd.cn_pnbuf : "(no path)");
+		}
+	}
+	if (*p == 0) {
+		return false;
+	}
+	while (*p != 0) {
+		const char *word = p;
+
+		while (*p != 0 && *p != ',') {
+			p++;
+		}
+		if ((size_t)(p - word) == namelen && strncmp(word, name, namelen) == 0) {
+			static uint32_t said;
+
+			if (said++ < 8) {
+				printf("exec: %.*s refused (boot-arg exec_deny)\n", (int)namelen, name);
+			}
+			return true;
+		}
+		if (*p == ',') {
+			p++;
+		}
+	}
+	return false;
+}
+
 __attribute__((noinline))
 static int
 exec_extract_strings(struct image_params *imgp)
 {
+	char            inject_env[512];
 	int error = 0;
 	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
 	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
 	user_addr_t     argv = imgp->ip_user_argv;
 	user_addr_t     envv = imgp->ip_user_envv;
+
+	if (exec_denied(imgp)) {
+		return EPERM;
+	}
 
 	/*
 	 * Adjust space reserved for the path name by however much padding it
@@ -6901,6 +7322,114 @@ exec_extract_strings(struct image_params *imgp)
 		}
 		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
 		imgp->ip_envc++;
+	}
+
+	/*
+	 * Boot-arg exec_env=NAME:VAR=VALUE: one more environment variable for the programs of that file name -- for
+	 * jobs whose definition is on the system image and cannot be changed from ours (bluetoothd's BT_HCI_TRANSPORT=H4:
+	 * launchd took /usr/sbin/bluetoothd and its own job file whatever our LaunchDaemons said, run w81n1)
+	 */
+	{
+		static char rule[160];
+		static int rule_read;
+		const char *colon, *name;
+		bool named = false;
+
+		if (!rule_read) {
+			rule_read = 1;
+			(void)PE_parse_boot_arg_str("exec_env", rule, sizeof(rule));
+		}
+		colon = rule[0] != 0 ? strchr(rule, ':') : NULL;
+		/*
+		 * NAME[,NAME...]:VAR=VALUE[;VAR=VALUE...], '~' for a space (boot-args end at spaces). hakios: several
+		 * names, for one variable given to a group of programs (OS_ACTIVITY_DT_MODE=1 to the processes of
+		 * the wallpaper, within the 608 bytes of boot-args)
+		 */
+		for (name = rule; colon != NULL && imgp->ip_ndp != NULL && name < colon && !named;) {
+			const char *end = name;
+
+			while (end < colon && *end != ',') {
+				end++;
+			}
+			named = (size_t)(end - name) == imgp->ip_ndp->ni_cnd.cn_namelen &&
+			    strncmp(name, imgp->ip_ndp->ni_cnd.cn_nameptr, (size_t)(end - name)) == 0;
+			name = end + 1;
+		}
+		if (named) {
+			const char *v = colon + 1;
+
+			while (*v != 0) {
+				char one[96];
+				size_t n = 0;
+
+				while (v[n] != 0 && v[n] != ';' && n < sizeof(one) - 1) {
+					one[n] = v[n] == '~' ? ' ' : v[n];
+					n++;
+				}
+				one[n] = 0;
+				if (n != 0 && imgp->ip_argspace >= new_ptr_size &&
+				    exec_add_user_string(imgp, CAST_USER_ADDR_T(one), UIO_SYSSPACE, TRUE) == 0 && imgp->ip_argspace >= new_ptr_size) {
+					imgp->ip_argspace -= new_ptr_size;
+					imgp->ip_envc++;
+					printf("exec: %.*s gets %s (exec_env)\n", (int)imgp->ip_ndp->ni_cnd.cn_namelen,
+					    imgp->ip_ndp->ni_cnd.cn_nameptr, one);
+				}
+				v += n;
+				if (*v == ';') {
+					v++;
+				}
+			}
+		}
+	}
+	/* one more variable for the programs that get our library inside them (see exec_inject_env) */
+	if (exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
+		{
+			extern void loader_log_line(const char *line);
+			char line[160];
+
+			snprintf(line, sizeof(line), "exec: %.*s gets %s\n", (int)imgp->ip_ndp->ni_cnd.cn_namelen,
+			    imgp->ip_ndp->ni_cnd.cn_nameptr, inject_env);
+			loader_log_line(line);
+		}
+		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
+		if (error) {
+			goto bad;
+		}
+		if (imgp->ip_argspace < new_ptr_size) {
+			error = E2BIG;
+			goto bad;
+		}
+		imgp->ip_argspace -= new_ptr_size;
+		imgp->ip_envc++;
+		/* boot-arg inject_print=1: and dyld says what it loads (does it take our library?) */
+		{
+			uint32_t print = 0;
+
+			if (PE_parse_boot_argn("inject_print", &print, sizeof(print)) && print &&
+			    exec_add_user_string(imgp, CAST_USER_ADDR_T("DYLD_PRINT_LIBRARIES=1"), UIO_SYSSPACE, TRUE) == 0 &&
+			    imgp->ip_argspace >= new_ptr_size) {
+				imgp->ip_argspace -= new_ptr_size;
+				imgp->ip_envc++;
+			}
+		}
+	}
+	/* ... and one for everybody when the logs are wanted on the console (see exec_applog_path) */
+	if (exec_applog_oslog(imgp)) {
+		/* Darwin 26's libsystem_trace also wants ACTIVITY_LOG_STDERR (mkjobs.py's STDERR_LOG) */
+		static const char * const oslog_env[] = { "OS_ACTIVITY_DT_MODE=YES", "ACTIVITY_LOG_STDERR=1", "CFLOG_FORCE_STDERR=1" };
+
+		for (unsigned v = 0; v < sizeof(oslog_env) / sizeof(oslog_env[0]); v++) {
+			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(oslog_env[v]), UIO_SYSSPACE, TRUE);
+			if (error) {
+				goto bad;
+			}
+			if (imgp->ip_argspace < new_ptr_size) {
+				error = E2BIG;
+				goto bad;
+			}
+			imgp->ip_argspace -= new_ptr_size;
+			imgp->ip_envc++;
+		}
 	}
 
 	/* Save space for envv[] NULL terminator */
@@ -7795,11 +8324,33 @@ handle_mac_transition:
 	 * Also, ensure we always see a modified identity version (rdar://129775819).
 	 */
 	int previous_pid_version = proc_get_ro(p)->p_idversion;
-	int new_pid_version;
-	do {
-		new_pid_version = OSIncrementAtomic(&nextpidversion);
-	} while (new_pid_version == previous_pid_version);
-	proc_setpidversion(p, new_pid_version);
+	{
+		/*
+		 * (hakios) Except when xpcproxy becomes the service it was spawned for: then the process keeps
+		 * xpcproxy's identity version, as if launchd had spawned the service itself, which is what launchd
+		 * means by eliding xpcproxy ("service will attempt to elide xpcproxy"; here it spawns xpcproxy all
+		 * the same).  RunningBoard keeps the audit token of such a process from before the exec and never
+		 * takes the newer one: every entitlement check it made for it failed (SecTaskLoadEntitlements
+		 * error 3) and web processes got no assertions.  Boot-arg xpcproxy_idversion=1: a new version, as XNU.
+		 */
+		static TUNABLE(uint32_t, xpcproxy_idversion, "xpcproxy_idversion", 0);
+
+		/*
+		 * (and only xpcproxy as launchd spawns it: a name alone is anybody's -- a program copied to a file called
+		 * xpcproxy that execs a setuid or entitled one would keep its audit token through the exec). Every job of
+		 * launchd's has parent 1, applications too, so the parent alone is not enough either: the program leaving
+		 * (p_textvp is still its file here) must lie on a read-only volume, the system's, where no one but root puts
+		 * a file called xpcproxy.
+		 */
+		if (xpcproxy_idversion || strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) != 0 || proc_ppid(p) != 1 ||
+		    p->p_textvp == NULLVP || !vnode_vfsisrdonly(p->p_textvp)) {
+			int new_pid_version;
+			do {
+				new_pid_version = OSIncrementAtomic(&nextpidversion);
+			} while (new_pid_version == previous_pid_version);
+			proc_setpidversion(p, new_pid_version);
+		}
+	}
 	task_set_uniqueid(proc_task(p));
 
 	/*
@@ -8773,6 +9324,11 @@ process_signature(proc_t p, struct image_params *imgp)
 	}
 
 done:
+	if (error && exec_trace) {
+		printf("exectrace: %s[%d]: process_signature failed: %d (csflags 0x%x, mac %d, cs_error %d)\n",
+		    p->p_comm, proc_getpid(p), error, imgp->ip_csflags, imgp->ip_mac_return,
+		    signature_failure_reason != OS_REASON_NULL);
+	}
 	if (0 == error) {
 		/*
 		 * Update the new process's signature-dependent process state.

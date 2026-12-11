@@ -29,12 +29,99 @@
 #include <sys/sysproto.h>
 #include <sys/kauth.h>
 #include <sys/bitstring.h>
+#include <sys/sysctl.h>
 
 #include <security/audit/audit.h>
 
 #if CONFIG_MACF
 #include <security/mac_framework.h>
 #endif
+
+/*
+ * Bring-up aid: boot-arg systrace=1 logs every BSD system call that fails,
+ * systrace=2 logs all of them (to the kernel message buffer). For calls that
+ * take a path, the path is shown. systrace_name=NAME keeps it to the processes
+ * of that name: with a whole system running, everybody's failed calls are
+ * megabytes a minute.
+ */
+static TUNABLE(uint32_t, systrace_level, "systrace", 0);
+static TUNABLE_STR(systrace_name, MAXCOMLEN + 1, "systrace_name", "");
+extern const char *syscallnames[];
+
+static void
+systrace_report(struct proc *proc, unsigned short syscode, struct uthread *uthread, int error)
+{
+	/* system calls whose first (or, for the second list, second) argument is a path */
+	static const unsigned short path_arg0[] = {
+		SYS_open, SYS_link, SYS_unlink, SYS_chdir, SYS_mknod, SYS_chmod, SYS_chown, SYS_access, SYS_readlink,
+		SYS_execve, SYS_chroot, SYS_rename, SYS_mkdir, SYS_rmdir, SYS_pathconf, SYS_getattrlist, SYS_setattrlist,
+		SYS_getxattr, SYS_listxattr, SYS_fsctl, SYS_stat64, SYS_lstat64, SYS_statfs64, SYS_open_nocancel,
+		SYS_open_dprotected_np, SYS_symlink, SYS_unmount, SYS_stat64_extended, SYS_lstat64_extended,
+	};
+	static const unsigned short path_arg1[] = {
+		SYS_mount, SYS_posix_spawn, SYS_openat, SYS_openat_nocancel, SYS_fstatat64, SYS_faccessat, SYS_readlinkat,
+		SYS_getattrlistat, SYS_mkdirat, SYS_unlinkat,
+	};
+	char path[160] = "";
+	/*
+	 * Two calls are worth more than their arguments' addresses, because what they ASK is the whole
+	 * of what they do. __mac_syscall carries the policy's name and the request number: this
+	 * kernel's AMFI stand-in answers only 0x5a and 0x60 and returns ENOPOLICY to anything else
+	 * (bsd/kern/kern_minimac.c), so a daemon refused there is refused in a way nothing in user
+	 * space can see -- and a library of ours cannot watch it either, since the call is made inside
+	 * libsystem and dyld interposing only stands between images. The name matters as much as the
+	 * number: the same call goes to Sandbox as well. And sysctl carries its MIB, which is the only
+	 * thing that says what was asked about.
+	 */
+	char detail[112] = "";
+	size_t done;
+
+	if (systrace_level < 2 && (error == 0 || error == EJUSTRETURN || error == ERESTART)) {
+		return;
+	}
+	if (systrace_name[0] != 0 && strncmp(proc->p_comm, systrace_name, MAXCOMLEN) != 0) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(path_arg0) / sizeof(path_arg0[0]); i++) {
+		if (path_arg0[i] == syscode) {
+			(void)copyinstr((user_addr_t)uthread->uu_arg[0], path, sizeof(path), &done);
+		}
+	}
+	for (unsigned i = 0; i < sizeof(path_arg1) / sizeof(path_arg1[0]); i++) {
+		if (path_arg1[i] == syscode) {
+			(void)copyinstr((user_addr_t)uthread->uu_arg[1], path, sizeof(path), &done);
+		}
+	}
+	path[sizeof(path) - 1] = 0;
+	if (syscode == SYS___mac_syscall) {
+		char policy[32] = "";
+
+		(void)copyinstr((user_addr_t)uthread->uu_arg[0], policy, sizeof(policy), &done);
+		policy[sizeof(policy) - 1] = 0;
+		snprintf(detail, sizeof(detail), " policy \"%s\" request %lld", policy,
+		    (long long)uthread->uu_arg[1]);
+	} else if (syscode == SYS_sysctl) {
+		int mib[6];
+		unsigned count = (unsigned)uthread->uu_arg[1];
+
+		if (count > 6) {
+			count = 6;
+		}
+		if (count > 0 && copyin((user_addr_t)uthread->uu_arg[0], mib, count * sizeof(mib[0])) == 0) {
+			size_t used = (size_t)snprintf(detail, sizeof(detail), " mib");
+
+			for (unsigned i = 0; i < count && used + 12 < sizeof(detail); i++) {
+				used += (size_t)snprintf(detail + used, sizeof(detail) - used, " %d", mib[i]);
+			}
+		}
+	}
+	detail[sizeof(detail) - 1] = 0;
+	printf("systrace: %s[%d] %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)%s%s%s%s = %d\n",
+	    proc->p_comm, proc_getpid(proc), syscallnames[syscode],
+	    (unsigned long long)uthread->uu_arg[0], (unsigned long long)uthread->uu_arg[1],
+	    (unsigned long long)uthread->uu_arg[2], (unsigned long long)uthread->uu_arg[3],
+	    path[0] ? " \"" : "", path, path[0] ? "\"" : "", detail, error);
+}
 
 #if CONFIG_DTRACE
 extern int32_t dtrace_systrace_syscall(struct proc *, void *, int *);
@@ -86,6 +173,121 @@ extern int mach_trap_count;
  *
  * Outputs:	none
  */
+/*
+ * Boot-arg errtrace=NAME:ERRNO (hakios): every system call of a process named NAME that fails with ERRNO, said with its
+ * number and first four arguments -- which call it is that a daemon dies of ("Operation not supported by device" and
+ * no word of what was asked), to be made to work rather than the daemon kept from asking. NAME "*" for every process;
+ * ERRNO 0 for every failure. errtrace=NAME:ERRNO:SYSCALL: that system call only, and with the caller's frame chain (the
+ * return addresses, and the shared cache's slide to name them by) -- which code of the process asks, when the call
+ * itself is one many libraries make (__mac_syscall for the Sandbox's container: PosterBoard, 27.11).
+ */
+extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+extern uint32_t hakios_task_slide(void);
+static char hakios_errtrace_name[MAXCOMLEN + 1];
+static int hakios_errtrace_errno = -1;          /* -1: not looked up yet; -2: off */
+static int hakios_errtrace_syscall = -1;        /* -1: every call, no frames */
+
+/* (sysctl kern.hakios.errtrace="NAME:ERRNO" the same in a run; "" off) */
+static void
+hakios_errtrace_set(const char *spec)
+{
+	const char *colon = strchr(spec, ':');
+
+	if (colon == NULL || colon == spec || (size_t)(colon - spec) > MAXCOMLEN) {
+		hakios_errtrace_errno = -2;
+		return;
+	}
+	memcpy(hakios_errtrace_name, spec, (size_t)(colon - spec));
+	hakios_errtrace_name[colon - spec] = 0;
+	int e = 0, call = -1;
+	const char *c;
+	for (c = colon + 1; *c >= '0' && *c <= '9'; c++) {
+		e = e * 10 + (*c - '0');
+	}
+	if (*c == ':') {
+		call = 0;
+		for (c++; *c >= '0' && *c <= '9'; c++) {
+			call = call * 10 + (*c - '0');
+		}
+	}
+	hakios_errtrace_syscall = call;
+	hakios_errtrace_errno = e;
+}
+
+static int
+hakios_errtrace_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char spec[48];
+	int error;
+
+	if (hakios_errtrace_errno >= 0) {
+		if (hakios_errtrace_syscall >= 0) {
+			snprintf(spec, sizeof(spec), "%s:%d:%d", hakios_errtrace_name, hakios_errtrace_errno, hakios_errtrace_syscall);
+		} else {
+			snprintf(spec, sizeof(spec), "%s:%d", hakios_errtrace_name, hakios_errtrace_errno);
+		}
+	} else {
+		spec[0] = 0;
+	}
+	error = sysctl_io_string(req, spec, sizeof(spec), 0, NULL);
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		hakios_errtrace_set(spec);
+	}
+	return error;
+}
+SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "bring-up diagnostics (HakiOS-derived)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, errtrace, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, hakios_errtrace_sysctl, "A",
+    "NAME:ERRNO: the failing system calls of that process said (errtrace=)");
+
+static void
+hakios_errtrace(struct proc *p, int code, const syscall_arg_t *args, int error)
+{
+	if (__improbable(hakios_errtrace_errno == -1)) {
+		char arg[48] = "";
+
+		hakios_errtrace_errno = -2;
+		if (PE_parse_boot_arg_str("errtrace", arg, sizeof(arg))) {
+			hakios_errtrace_set(arg);
+		}
+	}
+	if (hakios_errtrace_errno < 0 || (hakios_errtrace_errno != 0 && error != hakios_errtrace_errno) || error == EJUSTRETURN ||
+	    error == ERESTART) {
+		return;
+	}
+	if (strcmp(hakios_errtrace_name, "*") != 0 && strncmp(p->p_comm, hakios_errtrace_name, MAXCOMLEN) != 0) {
+		return;
+	}
+	if (hakios_errtrace_syscall >= 0 && code != hakios_errtrace_syscall) {
+		return;
+	}
+	hakios_tl("errtrace: %s[%d] syscall %d -> %d (%#llx %#llx %#llx %#llx)\n", p->p_comm, proc_getpid(p), code, error,
+	    (unsigned long long)args[0], (unsigned long long)args[1], (unsigned long long)args[2], (unsigned long long)args[3]);
+	if (hakios_errtrace_syscall >= 0) {
+		struct arm_saved_state *ss = find_user_regs(current_thread());
+		uint64_t fp, frame[2];
+		char frames[200];
+		int n;
+
+		if (ss == NULL || !is_saved_state64(ss)) {
+			return;
+		}
+		n = snprintf(frames, sizeof(frames), "errtrace:   slide %x lr %llx:", hakios_task_slide(),
+		    get_saved_state_lr(ss) & 0x0000007fffffffffULL);
+		fp = get_saved_state_fp(ss);
+		for (int i = 0; i < 14 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(frames) - 16; i++) {
+			if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+				break;
+			}
+			n += snprintf(frames + n, sizeof(frames) - (size_t)n, " %llx", frame[1] & 0x0000007fffffffffULL);
+			if (frame[0] <= fp) {
+				break;
+			}
+			fp = frame[0];
+		}
+		hakios_tl("%s\n", frames);
+	}
+}
+
 void
 unix_syscall(
 	struct arm_saved_state * state,
@@ -180,6 +382,13 @@ unix_syscall(
 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+
+	if (__improbable(systrace_level != 0)) {
+		systrace_report(proc, syscode, uthread, error);
+	}
+	if (__improbable(error != 0)) {
+		hakios_errtrace(proc, syscode, &uthread->uu_arg[0], error);
+	}
 
 #if CONFIG_MACF
 skip_syscall:

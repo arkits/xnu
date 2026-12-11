@@ -2025,6 +2025,7 @@ SECURITY_READ_ONLY_EARLY(static struct filterops) user_filtops = {
 #pragma mark workloop_filtops
 
 #define EPREEMPTDISABLED (-1)
+#define EKNOTE_HINT_DONE (-2)      /* NOTE_WL_DISCOVER_HINT went through: no knote stays */
 
 static inline void
 filt_wllock(struct kqworkloop *kqwl)
@@ -2098,6 +2099,10 @@ filt_wlupdate(struct kqworkloop *kqwl, struct knote *kn,
 	uint64_t mask = kev->ext[EV_EXTIDX_WL_MASK];
 	uint64_t udata = 0;
 	struct turnstile *ts = TURNSTILE_NULL;
+
+	if (op == FILT_WLTOUCH && (kev->fflags & NOTE_WL_DISCOVER_HINT)) {
+		return EKNOTE_HINT_DONE;
+	}
 
 	filt_wllock(kqwl);
 
@@ -2179,6 +2184,18 @@ again:
 		new_owner = THREAD_NULL;
 	}
 
+	/*
+	 * A hint names an owner only for a workloop that has none and no servicer bound to it: it must not
+	 * take the workloop from the thread that holds it, which would then end its ownership in vain and
+	 * leave a stranger as the owner, and no servicer would ever be asked for the workloop's work.
+	 */
+	if ((kev->fflags & NOTE_WL_DISCOVER_HINT) &&
+	    (cur_owner != THREAD_NULL || kqr_thread(kqr) != THREAD_NULL || new_owner == THREAD_NULL)) {
+		/* nothing changes hands: phase 3 must not drop cur_owner's reference (the found one goes as extra) */
+		new_owner = cur_owner;
+		goto out;
+	}
+
 	if (error == 0) {
 		if ((kev->fflags & NOTE_WL_THREAD_REQUEST) && (kev->flags & EV_DELETE)) {
 			action = KQWL_UTQ_SET_QOS_INDEX;
@@ -2225,6 +2242,20 @@ again:
 	/* If already tracked as servicer, don't track as owner */
 	if (new_owner == kqr_thread(kqr)) {
 		new_owner = THREAD_NULL;
+	}
+	/* a thread request that discovers no owner forgets one that was only hinted */
+	if ((kev->fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER)) == NOTE_WL_THREAD_REQUEST &&
+	    kqwl->kqwl_owner_hint) {
+		new_owner = THREAD_NULL;
+	}
+
+	if (cur_owner == new_owner) {
+		/* a discovery that is not a hint confirms the owner */
+		if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_HINT)) == NOTE_WL_DISCOVER_OWNER) {
+			kqwl->kqwl_owner_hint = false;
+		}
+	} else {
+		kqwl->kqwl_owner_hint = new_owner != THREAD_NULL && (kev->fflags & NOTE_WL_DISCOVER_HINT);
 	}
 
 	if (cur_owner != new_owner) {
@@ -2344,6 +2375,9 @@ out:
 	if (extra_thread_ref) {
 		thread_deallocate_safe(extra_thread_ref);
 	}
+	if (error == 0 && (kev->fflags & NOTE_WL_DISCOVER_HINT)) {
+		return EKNOTE_HINT_DONE;
+	}
 	return error;
 }
 
@@ -2456,7 +2490,8 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
 	switch (command) {
 	case NOTE_WL_THREAD_REQUEST:
-		if (kn->kn_id != kqwl->kqwl_dynamicid) {
+		if (kn->kn_id != kqwl->kqwl_dynamicid ||
+		    (kn->kn_sfflags & NOTE_WL_DISCOVER_HINT)) {
 			error = EINVAL;
 			goto out;
 		}
@@ -2488,6 +2523,11 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
 			error = EINVAL;
 			goto out;
 		}
+		/* a hint is a discovery */
+		if ((kn->kn_sfflags & (NOTE_WL_DISCOVER_HINT | NOTE_WL_DISCOVER_OWNER)) == NOTE_WL_DISCOVER_HINT) {
+			error = EINVAL;
+			goto out;
+		}
 		break;
 
 	case NOTE_WL_SYNC_IPC:
@@ -2495,7 +2535,7 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
 			error = EINVAL;
 			goto out;
 		}
-		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) {
+		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_HINT)) {
 			error = EINVAL;
 			goto out;
 		}
@@ -2514,6 +2554,11 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
 	if (error == EPREEMPTDISABLED) {
 		error = 0;
 		result = FILTER_THREADREQ_NODEFEER;
+	}
+	if (error == EKNOTE_HINT_DONE) {
+		/* the owner is known: the knote goes, with no error for userland */
+		knote_set_error(kn, 0);
+		return result;
 	}
 out:
 	if (error) {
@@ -2680,7 +2725,7 @@ filt_wlvalidate_kev_flags(struct knote *kn, struct kevent_qos_s *kev,
 	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
 	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
 
-	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && (kev->flags & EV_DELETE)) {
+	if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_HINT)) && (kev->flags & EV_DELETE)) {
 		return EINVAL;
 	}
 	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
@@ -2756,6 +2801,9 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
 	if (error == EPREEMPTDISABLED) {
 		error = 0;
 		result = FILTER_THREADREQ_NODEFEER;
+	}
+	if (error == EKNOTE_HINT_DONE) {
+		return result;
 	}
 
 out:
@@ -3428,6 +3476,7 @@ kqworkloop_dealloc(struct kqworkloop *kqwl, bool hash_remove)
 		}
 		thread_deallocate(cur_owner);
 		kqwl->kqwl_owner = THREAD_NULL;
+		kqwl->kqwl_owner_hint = false;
 	}
 
 	if (kqwl->kqwl_state & KQ_HAS_TURNSTILE) {
@@ -5672,6 +5721,7 @@ kqueue_threadreq_bind(struct proc *p, workq_threadreq_t kqr, thread_t thread,
 			 * owners and everything would basically go downhill from here.
 			 */
 			kqu.kqwl->kqwl_owner = THREAD_NULL;
+			kqu.kqwl->kqwl_owner_hint = false;
 			if (kqworkloop_override(kqu.kqwl)) {
 				thread_drop_kevent_override(thread);
 			}
@@ -8949,12 +8999,18 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
 		total_size += event_msg->dv[i].data_length;
 	}
 
-	if (total_size > MLEN) {
+	/*
+	 * HakiOS: an event may fill a cluster, not only a small mbuf. Apple80211's report of the link's quality
+	 * (event 39) is 592 bytes, the least IO80211 of iOS 27 takes (__dispatchlqmChangedEvent); Apple's drivers
+	 * hand it over through their user client, the port's through a kernel event -- which stopped here at MLEN
+	 * and was dropped, so wifid never heard the signal after a join and the status bar drew no bars.
+	 */
+	if (total_size > MCLBYTES) {
 		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
 		return EMSGSIZE;
 	}
 
-	m = m_get(wait, MT_DATA);
+	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
 	if (m == 0) {
 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
 		return ENOMEM;

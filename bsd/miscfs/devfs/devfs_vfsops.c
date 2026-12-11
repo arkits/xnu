@@ -112,8 +112,13 @@ devfs_init(__unused struct vfsconf *vfsp)
 	if (devfs_sinit()) {
 		return ENOTSUP;
 	}
+	/*
+	 * hakios: readable by everyone. Every launchd job here has the console as its standard output
+	 * and error, and Darwin 26's launchd opens them read-write after taking on the job's user: with
+	 * 0622 every daemon that is not root (logd, distnoted, ...) failed to spawn with EACCES.
+	 */
 	devfs_make_node(makedev(0, 0), DEVFS_CHAR,
-	    UID_ROOT, GID_WHEEL, 0622, "console");
+	    UID_ROOT, GID_WHEEL, 0666, "console");
 	devfs_make_node(makedev(2, 0), DEVFS_CHAR,
 	    UID_ROOT, GID_WHEEL, 0666, "tty");
 #if CONFIG_DEV_KMEM

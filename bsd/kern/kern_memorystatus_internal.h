@@ -277,7 +277,15 @@ memorystatus_action_t memorystatus_pick_action(jetsam_state_t state,
     bool suspended_swappable_apps_remaining,
     bool swappable_apps_remaining, int *jld_idle_kills);
 
-#define MEMSTAT_PERCENT_TOTAL_PAGES(p) ((uint32_t)(p * atop_64(max_mem) / 100))
+/*
+ * hakios: the memory there is to manage.  max_mem is the kernel's whole memory window, and here
+ * more than half of it is the system image -- a RAM disk the kernel boots from, which is nobody's
+ * to use or give back.  Thresholds taken as a per-cent of max_mem had idle daemons (and soon the
+ * window server) jetsammed with a quarter of the usable memory still free.  sane_size leaves the
+ * image and the kernel out, so jetsam sizes itself to the memory processes can actually use.
+ */
+#define memstat_memory_size     sane_size
+#define MEMSTAT_PERCENT_TOTAL_PAGES(p) ((uint32_t)(p * atop_64(memstat_memory_size) / 100))
 
 /*
  * Take a (redacted) zprint snapshot along with the jetsam snapshot.

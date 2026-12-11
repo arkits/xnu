@@ -1343,7 +1343,10 @@ parse_machfile(
 		} else {
 			/* Check properties of static executables (disallowed except for development) */
 #if !(DEVELOPMENT || DEBUG)
-			return LOAD_FAILURE;
+			/* hakios: but for process 1 -- a port's first init, as QEMU's (tools/qemu-init/), is static */
+			if (proc_getpid(p) != 1) {
+				return LOAD_FAILURE;
+			}
 #endif
 		}
 		break;

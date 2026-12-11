@@ -418,6 +418,7 @@ bsd/kern/kern_physio.c			standard
 bsd/kern/kern_priv.c			standard
 bsd/kern/kern_proc.c			standard
 bsd/kern/kern_prot.c			standard
+bsd/kern/kern_minimac.c			optional config_macf
 bsd/kern/kern_resource.c		standard
 bsd/kern/kern_shutdown.c		standard
 bsd/kern/kern_sig.c			standard

@@ -161,6 +161,7 @@ extern void mbuf_tag_init(void);
 #if CONFIG_VNGUARD
 extern void vnguard_policy_init(void);
 #endif
+extern void minimac_policy_init(void);
 #endif
 
 #if HYPERVISOR
@@ -838,6 +839,9 @@ kernel_bootstrap_thread(void)
 	kernel_bootstrap_log("vnguard_policy_init");
 	vnguard_policy_init();
 #endif
+	/* stand-ins for the AMFI and Sandbox policies (bsd/kern/kern_minimac.c) */
+	kernel_bootstrap_log("minimac_policy_init");
+	minimac_policy_init();
 #endif
 
 #if CONFIG_DTRACE
@@ -1121,6 +1125,21 @@ scale_setup(void)
 		serverperfmode = (pe_serverperfmode != 0);
 	}
 #if defined(__LP64__)
+	/*
+	 * If task_max or thread_max held garbage here, before any driver ran,
+	 * ulock_initialize's hash for thread_max threads would panic.
+	 * Put back to the built-in value, with what lies around it.
+	 */
+	if (task_max <= 0 || task_max > 100000 || thread_max <= 0 || thread_max > 500000) {
+		const uint32_t *around = (const uint32_t *)((uintptr_t)&task_max & ~(uintptr_t)0x1f) - 8;
+
+		printf("scale_setup: task_max %d thread_max %d are not what was built (%d, %d): something wrote the kernel's data; "
+		    "at %p: %08x %08x %08x %08x %08x %08x %08x %08x | %08x %08x %08x %08x %08x %08x %08x %08x\n", task_max, thread_max,
+		    CONFIG_TASK_MAX, CONFIG_THREAD_MAX, around, around[0], around[1], around[2], around[3], around[4], around[5], around[6],
+		    around[7], around[8], around[9], around[10], around[11], around[12], around[13], around[14], around[15]);
+		task_max = CONFIG_TASK_MAX;
+		thread_max = CONFIG_THREAD_MAX;
+	}
 	typeof(task_max) task_max_base = task_max;
 
 
@@ -1148,8 +1167,11 @@ scale_setup(void)
 		task_threadmax = task_max;
 		thread_max = task_max * 5;
 	}
+	/* What it was worked out from */
+	printf("scale_setup: max_mem_actual %#llx sane_size %#llx serverperfmode %d scale %d base %d -> task_max %d thread_max %d\n",
+	    (unsigned long long)max_mem_actual, (unsigned long long)sane_size, (int)serverperfmode, scale, (int)task_max_base, task_max,
+	    thread_max);
 
 #endif
-
 	bsd_scale_setup(scale);
 }

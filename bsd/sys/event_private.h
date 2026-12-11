@@ -269,7 +269,16 @@ typedef uint64_t kqueue_id_t;
 #define NOTE_WL_END_OWNERSHIP    0x00000020
 #define NOTE_WL_DISCOVER_OWNER   0x00000080
 #define NOTE_WL_IGNORE_ESTALE    0x00000100
-#define NOTE_WL_UPDATES_MASK     0x000001f0 /* Mask of all the [in] updates above */
+/*
+ * A hint (iOS 27's libdispatch, xnu-13432): a SYNC_WAKE | DISCOVER_OWNER that tells who owns the
+ * workloop -- a sync waiter's word about the owner of an inner queue held without contention -- and
+ * leaves no knote behind. On an existing knote it changes nothing. An owner known only from a hint is
+ * forgotten by the next thread request that does not discover one, and confirmed by a plain discover.
+ * Without this a hinted knote stayed armed as "woken" and that thread's next SYNC_WAIT returned at
+ * once: the waiter went on with a queue it did not own.
+ */
+#define NOTE_WL_DISCOVER_HINT    0x00000200
+#define NOTE_WL_UPDATES_MASK     0x000003f0 /* Mask of all the [in] updates above */
 
 #define NOTE_WL_UPDATE_OWNER     0 /* ... compatibility define ... */
 

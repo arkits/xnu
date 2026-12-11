@@ -101,6 +101,8 @@ osfmk/arm/machine_cpuid.c	standard
 osfmk/arm/machine_routines_common.c		standard
 osfmk/arm64/lock_ticket_pv.c		optional config_pv_ticket
 osfmk/arm64/machine_routines.c		standard
+osfmk/arm64/user_exception_trace.c	standard
+osfmk/arm64/rpi_hakios_shim.c		standard
 osfmk/arm64/machine_routines_asm.s	optional nos_arm_asm
 osfmk/arm64/machine_task.c		standard
 osfmk/arm/machine_routines_apple.c	optional nos_arm_asm

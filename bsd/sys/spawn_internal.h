@@ -276,6 +276,15 @@ typedef struct _posix_spawnattr {
 } *_posix_spawnattr_t;
 
 /*
+ * hakios: Darwin 27's struct _posix_spawnattr (attr_size 0x100): the same as this one up to psa_sec_flags,
+ * then 8 bytes of fields this kernel has not got; psa_crash_count, psa_throttle_timeout,
+ * psa_kqworkloop_soft_limit, psa_kqworkloop_hard_limit and psa_conclave_mem_limit follow from 0xb4.
+ * posix_spawn() reads them from there (bsd/kern/kern_exec.c).
+ */
+#define PSA_DARWIN27_SIZE  0x100
+#define PSA_DARWIN27_TAIL  0xb4
+
+/*
  * Task Sec flags, psa_sec_flags
  */
 __options_decl(posix_spawn_secflag_options, uint16_t, {

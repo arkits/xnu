@@ -1043,7 +1043,7 @@ __options_closed_decl(memorystatus_policy_t, uint8_t, {
 
 static memorystatus_policy_t memstat_policy_config = kPolicyDefault;
 
-#define MEMSTAT_PAGE_SHORTAGE_THRESHOLD_MAX ((uint32_t)(atop_64(max_mem) / 2))
+#define MEMSTAT_PAGE_SHORTAGE_THRESHOLD_MAX ((uint32_t)(atop_64(memstat_memory_size) / 2)) /* hakios: sane_size, not max_mem (the RAM-disk image is not manageable memory) */
 
 /*
  * Jetsam Page Shortage Thresholds (PSTs):

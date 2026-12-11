@@ -3722,7 +3722,13 @@ kauth_cred_alloc(kauth_cred_t parent_cred, kauth_cred_t model_cred)
 	newcred = zalloc_ro(ZONE_ID_KAUTH_CRED, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	new_rw->crw_cred = newcred;
 
-#if HAS_APPLE_PAC
+	/*
+	 * cr_label is declared OS_PTRAUTH_SIGNED_PTR, which this tree leaves plain unless
+	 * XNU_PTRAUTH_SIGNED_DATA_PTRS is set (libkern/os/base.h, XNU_PTRAUTH_DATA_PTRS_PLAIN).
+	 * Only sign it by hand when the field is actually signed; otherwise the reads (plain) see a
+	 * signed pointer and e.g. the free path hands it to kvtophys as a raw VA and panics.
+	 */
+#if HAS_APPLE_PAC && !XNU_PTRAUTH_DATA_PTRS_PLAIN
 	{
 		void *naked_ptr = model_cred->cr_label;
 		void *signed_ptr;

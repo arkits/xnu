@@ -564,7 +564,18 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
 #endif /* !defined(XNU_TARGET_OS_OSX) */
 
 static uint32_t         gNoIdleFlag = 0;
-static uint32_t         gSleepDisabledFlag = 0;
+/*
+ * hakios: the system sleeps with boot-arg syssleep=1. Its sleep: the other processors switch
+ * themselves off (PSCI CPU_OFF), and the boot processor waits for the power button, a wake asked
+ * for or the host (osfmk/arm64/psci_smp.c psci_smp_sleep_boot_cpu()), and then goes on as Apple's
+ * do on waking. Without syssleep=1 powerd's requests for system sleep, which come within seconds
+ * of the screen locking, are refused: the system stays awake with its display off, and the side
+ * button or a tap wakes the screen. Nor does it sleep while the scheduler does not know of every
+ * processor (hakios_cpus_ready).
+ */
+static uint32_t         gSleepDisabledFlag = 1;
+/* iokit/Kernel/GenericARMPE.cpp: the scheduler has been told every processor is up, which sleep needs (IOCPUSleepKernel()) */
+extern "C" bool         hakios_cpus_ready;
 static uint32_t         gSwdPanic = 1;
 static uint32_t         gSwdSleepTimeout = 0;
 static uint32_t         gSwdWakeTimeout = 0;
@@ -1762,6 +1773,13 @@ IOPMrootDomain::start( IOService * nub )
 #endif /* DEVELOPMENT || DEBUG */
 
 	PE_parse_boot_argn("noidle", &gNoIdleFlag, sizeof(gNoIdleFlag));
+	{
+		uint32_t syssleep = 0;
+
+		if (PE_parse_boot_argn("syssleep", &syssleep, sizeof(syssleep)) && syssleep) {
+			gSleepDisabledFlag = 0;
+		}
+	}
 	PE_parse_boot_argn("swd_sleeptimeout", &gSwdSleepTimeout, sizeof(gSwdSleepTimeout));
 	PE_parse_boot_argn("swd_waketimeout", &gSwdWakeTimeout, sizeof(gSwdWakeTimeout));
 	PE_parse_boot_argn("swd_timeout", &gSwdSleepWakeTimeout, sizeof(gSwdSleepWakeTimeout));
@@ -7809,7 +7827,7 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
 	// Conditions that prevent idle and demand system sleep.
 
 	do {
-		if (gSleepDisabledFlag) {
+		if (gSleepDisabledFlag || !hakios_cpus_ready) {
 			err = kPMConfigPreventSystemSleep;
 			break;
 		}

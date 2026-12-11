@@ -719,6 +719,18 @@ work_interval_get_priority(thread_t thread)
 	return priority;
 }
 
+/*
+ * (hakios) What kind of work the thread's work interval is for: one of WORK_INTERVAL_TYPE_*,
+ * or WORK_INTERVAL_TYPE_LAST for a thread that has joined none.
+ */
+uint32_t
+kern_work_interval_type_of_thread(thread_t thread)
+{
+	const struct work_interval *work_interval = thread->th_work_interval;
+
+	return work_interval ? work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK : WORK_INTERVAL_TYPE_LAST;
+}
+
 kern_return_t
 kern_work_interval_get_policy(struct work_interval *work_interval,
     integer_t *policy,

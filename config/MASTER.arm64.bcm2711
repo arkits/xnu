@@ -23,7 +23,7 @@
 #  LIBKERN_BASE =    [ libkerncpp config_blocks crypto_sha2 config_crypto_bearssl zlib ]
 #  MACH_BASE =       [ mach importance_inheritance config_atm config_coalitions config_iosched config_telemetry ]
 #  SCHED_BASE =      [ config_sched_timeshare_core config_sched_deferred_ast ]
-#  SECURITY_BASE =   [ config_macf config_no_amfi ]
+#  SECURITY_BASE =   [ config_macf ]
 #  VM_BASE =         [ vm_pressure_events memorystatus ]
 #
 #  RELEASE =         [ KERNEL_RELEASE BSD_BASE FILESYS_BASE IOKIT_BASE LIBKERN_BASE MACH_BASE SCHED_BASE SECURITY_BASE VM_BASE ]

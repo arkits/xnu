@@ -461,4 +461,12 @@ extern int sched_rt_n_backup_processors;
 extern bool system_is_SMT;
 #endif /* CONFIG_SCHED_SMT */
 
+/*
+ * The "secondaries" are not the second threads of hyperthreaded cores but slower cores of their
+ * own, each paired with a faster one (ml_pair_slow_processors() in osfmk/arm64/machine_routines.c):
+ * the scheduler still prefers the primaries, but what runs on one core does not slow the other.
+ * On homogeneous cores (QEMU virt) nothing pairs, so this stays false.
+ */
+extern bool sched_slow_secondaries;
+
 #endif  /* _KERN_SCHED_H_ */

@@ -3683,6 +3683,25 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
 	return obj;
 }
 
+/*
+ * Boot-arg regtrace=1: report the registry properties user space asks for and does not
+ * find (regtrace=2: every property asked for). Shows what a daemon expects of a driver.
+ */
+static TUNABLE(uint32_t, regtrace_level, "regtrace", 0);
+
+static void
+regtrace_report(IORegistryEntry * entry, const char * property, bool found)
+{
+	char procname[32] = "?";
+
+	if (regtrace_level == 0 || (found && regtrace_level < 2)) {
+		return;
+	}
+	proc_selfname(procname, sizeof(procname));
+	IOLog("regtrace: %s[%d] %s(%s).%s %s\n", procname, proc_selfpid(), entry->getName(),
+	    entry->getMetaClass()->getClassName(), property, found ? "found" : "MISSING");
+}
+
 /* Routine io_registry_entry_get_property */
 kern_return_t
 is_io_registry_entry_get_property_bytes(
@@ -3710,6 +3729,7 @@ is_io_registry_entry_get_property_bytes(
 #endif
 
 	obj = IOCopyPropertyCompatible(entry, property_name);
+	regtrace_report(entry, property_name, obj != NULL);
 	if (!obj) {
 		return kIOReturnNoResources;
 	}
@@ -3778,6 +3798,7 @@ is_io_registry_entry_get_property(
 #endif
 
 	obj = IOCopyPropertyCompatible(entry, property_name);
+	regtrace_report(entry, property_name, obj != NULL);
 	if (!obj) {
 		return kIOReturnNotFound;
 	}
@@ -3826,6 +3847,7 @@ is_io_registry_entry_get_property_recursively(
 
 	obj = entry->copyProperty( property_name,
 	    IORegistryEntry::getPlane( plane ), options );
+	regtrace_report(entry, property_name, obj != NULL);
 	if (!obj) {
 		return kIOReturnNotFound;
 	}
@@ -4020,6 +4042,7 @@ is_io_registry_entry_get_property_bin_buf(
 	}
 
 	err = kIOReturnNotFound;
+	IORegistryEntry * asked = entry;
 	if (gIORegistryEntryPropertyKeysKey == sym) {
 		obj = entry->copyPropertyKeys();
 	} else {
@@ -4052,6 +4075,7 @@ is_io_registry_entry_get_property_bin_buf(
 	}
 
 	sym->release();
+	regtrace_report(asked, property_name, obj != NULL);
 	if (!obj) {
 		return err;
 	}

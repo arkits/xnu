@@ -63,7 +63,17 @@
 #if defined(HAS_APPLE_PAC)
 #include <ptrauth.h>
 #include <arm/misc_protos.h>
+#elif defined(__arm64__)
+#include <ptrauth.h>            /* (ptrauth_key: a core without pointer authentication runs arm64e code too) */
 #endif /* defined(HAS_APPLE_PAC) */
+
+/*
+ * The arm64e fixup formats: with pointer authentication, and on a core without it (arm64) too, where
+ * an authenticated pointer is written unsigned (see bsd/dev/arm/kern_machdep.c).
+ */
+#if defined(HAS_APPLE_PAC) || defined(__arm64__)
+#define DYLD_PAGER_ARM64E_FIXUPS 1
+#endif
 
 
 /* For speculation macros */
@@ -557,7 +567,7 @@ fixupPage32(
 	return KERN_SUCCESS;
 }
 
-#if defined(HAS_APPLE_PAC)
+#if DYLD_PAGER_ARM64E_FIXUPS
 /*
  * Sign a pointer needed for fixups.
  */
@@ -576,6 +586,17 @@ signPointer(
 		*signedAddr = 0;
 		return KERN_SUCCESS;
 	}
+#if !defined(HAS_APPLE_PAC)
+	(void)loc;
+	(void)addrDiv;
+	(void)diversity;
+	(void)pager;
+	if (key > ptrauth_key_asdb) {
+		return KERN_FAILURE;
+	}
+	*signedAddr = unsignedAddr;     /* hakios: no pointer authentication, nothing is signed */
+	return KERN_SUCCESS;
+#else /* !defined(HAS_APPLE_PAC) */
 
 	uint64_t extendedDiscriminator = diversity;
 	if (addrDiv) {
@@ -585,7 +606,14 @@ signPointer(
 	switch (key) {
 	case ptrauth_key_asia:
 	case ptrauth_key_asda:
-		if (pager->dyld_a_key == 0 || arm_user_jop_disabled()) {
+		/*
+		 * dyld_a_key == 0 is the default shared region (launchd).  On Apple that means the
+		 * process-independent default key and the pointer is left as-is; the standard-PAC
+		 * backend instead derives a real key from the jop value (0 included) and the process
+		 * authenticates with it, so we must sign for key 0 too (same as the shared-region
+		 * pager -- vm_shared_region.c; docs/ARM64E.md milestone 3).
+		 */
+		if (arm_user_jop_disabled()) {
 			*signedAddr = unsignedAddr;
 		} else {
 			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
@@ -601,6 +629,7 @@ signPointer(
 		return KERN_FAILURE;
 	}
 	return KERN_SUCCESS;
+#endif /* !defined(HAS_APPLE_PAC) */
 }
 
 /*
@@ -813,7 +842,7 @@ fixupCachePageAuth64(
 	} while (valid_chain);
 	return KERN_SUCCESS;
 }
-#endif /* defined(HAS_APPLE_PAC) */
+#endif /* DYLD_PAGER_ARM64E_FIXUPS */
 
 
 /*
@@ -922,7 +951,7 @@ fixup_page(
 	 * Route to the appropriate fixup routine
 	 */
 	switch (hdr->mwli_pointer_format) {
-#if defined(HAS_APPLE_PAC)
+#if DYLD_PAGER_ARM64E_FIXUPS
 	case DYLD_CHAINED_PTR_ARM64E:
 		fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, false);
 		break;
@@ -933,7 +962,7 @@ fixup_page(
 	case DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE:
 		fixupCachePageAuth64(userVA, contents, pager, segInfo, pageIndex);
 		break;
-#endif /* defined(HAS_APPLE_PAC) */
+#endif /* DYLD_PAGER_ARM64E_FIXUPS */
 	case DYLD_CHAINED_PTR_64:
 		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
 		break;

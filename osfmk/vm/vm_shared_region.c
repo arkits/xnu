@@ -3331,7 +3331,7 @@ vm_shared_region_slide_page_v3(
 				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
 			}
 
-			if (jop_key != 0 && si->si_ptrauth && !arm_user_jop_disabled()) {
+			if (si->si_ptrauth && !arm_user_jop_disabled()) {
 #if CONFIG_SPTM
 				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
 #else /* CONFIG_SPTM */
@@ -3345,6 +3345,9 @@ vm_shared_region_slide_page_v3(
 			} else {
 				memcpy(rebaseLocation, &value, sizeof(value));
 			}
+#else /* __has_feature(ptrauth_calls) */
+			/* hakios: no pointer authentication, the pointer stays unsigned (see bsd/dev/arm/kern_machdep.c) */
+			memcpy(rebaseLocation, &value, sizeof(value));
 #endif /* __has_feature(ptrauth_calls) */
 		} else {
 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
@@ -3550,7 +3553,7 @@ vm_shared_region_slide_page_v5(
 				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
 			}
 
-			if (jop_key != 0 && si->si_ptrauth && !arm_user_jop_disabled()) {
+			if (si->si_ptrauth && !arm_user_jop_disabled()) {
 #if CONFIG_SPTM
 				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
 #else /* CONFIG_SPTM */
@@ -3564,6 +3567,9 @@ vm_shared_region_slide_page_v5(
 			} else {
 				memcpy(rebaseLocation, &value, sizeof(value));
 			}
+#else /* __has_feature(ptrauth_calls) */
+			/* hakios: no pointer authentication, the pointer stays unsigned (see bsd/dev/arm/kern_machdep.c) */
+			memcpy(rebaseLocation, &value, sizeof(value));
 #endif /* __has_feature(ptrauth_calls) */
 		} else {
 			// the value already has the correct low bits, so just add in the high8 if it exists

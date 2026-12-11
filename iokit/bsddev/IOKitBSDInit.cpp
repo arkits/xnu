@@ -714,7 +714,14 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	assert(matching);
 	matching->setObject(gIOResourceMatchedKey, gIOBSDKey);
 
-	if ((service = IOService::waitForMatchingService(matching, 30ULL * kSecondScale))) {
+	/* rd=mdN, a root on a memory device, needs no file system's driver: no 30-second wait for one */
+	char rdEarly[kMaxBootVar];
+	uint64_t bsdWait = 30ULL * kSecondScale;
+	if (PE_parse_boot_argn("rd", rdEarly, sizeof(rdEarly)) && rdEarly[0] == 'm' && rdEarly[1] == 'd') {
+		bsdWait = kSecondScale / 10;
+	}
+
+	if ((service = IOService::waitForMatchingService(matching, bsdWait))) {
 		OSSafeReleaseNULL(service);
 	} else {
 		IOLog("!BSD\n");
@@ -796,6 +803,17 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 				}
 #endif /* __LP64__ */
 				(void)mdevadd(-1, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);        /* Initialize it and pass back the device number */
+			}
+			/*
+			 * A second image the loader may have left in memory (it becomes
+			 * /dev/md1): a volume for user space to mount, never the root.
+			 */
+			data = (OSData *)regEntry->getProperty("RAMDisk1");
+			if (data && data->getLength() >= 2 * sizeof(uintptr_t)) {
+				uintptr_t *ramdParms = (uintptr_t *)data->getBytesNoCopy();
+				if (ramdParms[1] <= (((uint64_t)UINT_MAX) << 12)) {
+					(void)mdevadd(-1, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);
+				}
 			}
 			regEntry->release();                                                            /* Toss the entry */
 		}

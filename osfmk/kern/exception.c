@@ -739,6 +739,11 @@ check_exc_receiver_dependency(
  *	Returns:
  *		KERN_SUCCESS if exception is handled by any of the handlers.
  */
+#if defined(__arm64__)
+extern void user_exception_trace(exception_type_t exception, mach_exception_data_t code,
+    mach_msg_type_number_t count, thread_t thread);
+#endif
+
 kern_return_t
 exception_triage_thread(
 	exception_type_t        exception,
@@ -752,6 +757,11 @@ exception_triage_thread(
 	lck_mtx_t               *mutex;
 	struct exception_action *actions;
 	kern_return_t   kr = KERN_FAILURE;
+
+#if defined(__arm64__)
+	/* bring-up aid, see osfmk/arm64/user_exception_trace.c */
+	user_exception_trace(exception, code, codeCnt, thread);
+#endif
 
 	assert(exception != EXC_RPC_ALERT);
 
@@ -879,6 +889,13 @@ maybe_unrecoverable_exception_triage(
 	int pid = proc_selfpid();
 	char *proc_name = proc_name_address(proc);
 	os_log_error(OS_LOG_DEFAULT, "%s: process %s[%d] hit an unrecoverable exception\n", __func__, proc_name, pid);
+	{
+		/* hakios: the trap that ends it (esr holds the BRK comment) and where, in the loader's log;
+		 * it never reaches postsig, where a crash is otherwise reported */
+		extern void hk_crash_report(const char *name, int pid, int sig);
+
+		hk_crash_report(proc_name, pid, 9 /* SIGKILL */);
+	}
 
 	exception_info_t info = {
 		/*

@@ -1115,6 +1115,14 @@ __pthread_kill(__unused proc_t p, struct __pthread_kill_args *uap,
 	thread_t target_act;
 	int error = 0;
 	int signum = uap->sig;
+
+#if defined(__arm64__)
+	if (signum == SIGABRT) {
+		extern void user_abort_trace(void);
+
+		user_abort_trace();             /* no crash reporter here: this is where an abort() gets recorded */
+	}
+#endif
 	struct uthread *uth;
 
 	target_act = (thread_t)port_name_to_thread(uap->thread_port,
@@ -2071,6 +2079,18 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
 	kauth_cred_t            my_cred;
 	char                    *launchd_exit_reason_desc = NULL;
 	boolean_t               update_thread_policy = FALSE;
+
+	/* hakios: who is killed, by whom and why: a SIGKILL otherwise leaves no word ("exec: " is kept) */
+	if (signum == SIGKILL && p != PROC_NULL) {
+		extern void loader_log_line(const char *line);
+		char line[200];
+		proc_t self = current_proc();
+
+		snprintf(line, sizeof(line), "exec: SIGKILL to %s[%d] from %s[%d], reason namespace %u code %#llx\n",
+		    proc_best_name(p), proc_getpid(p), self ? proc_best_name(self) : "?", self ? proc_getpid(self) : -1,
+		    signal_reason ? signal_reason->osr_namespace : 0, signal_reason ? signal_reason->osr_code : 0ull);
+		loader_log_line(line);
+	}
 
 	if ((u_int)signum >= NSIG || signum == 0) {
 		panic("psignal: bad signal number %d", signum);
@@ -3119,6 +3139,14 @@ postsig_locked(int signum)
 			p->p_sigacts.ps_sig = signum;
 			proc_signalend(p, 1);
 			proc_unlock(p);
+			{
+				/*
+				 * hakios: see loader_return.c. After the proc lock is let go of: the report reads the process's memory,
+				 * and a page it waits for under memory pressure would hold jetsam's exit of this very process behind it.
+				 */
+				extern void hk_crash_report(const char *name, int pid, int sig);
+				hk_crash_report(p->p_comm, proc_getpid(p), signum);
+			}
 #if CONFIG_COREDUMP || CONFIG_UCOREDUMP
 			/*
 			 * For now, driver dumps are only performed by xnu.

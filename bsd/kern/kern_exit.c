@@ -1524,6 +1524,21 @@ abort_with_payload_internal(proc_t p,
 	if (abort_should_be_throttled(p, reason_namespace, internal_flags)) {
 		return EQFULL;
 	}
+	/* hakios: why a process gave up (dyld's halt() among them), in the loader's log ("exec: " is kept) */
+	{
+		extern void loader_log_line(const char *line);
+		char text[160] = "", line[240];
+		size_t got = 0;
+
+		if (reason_string != USER_ADDR_NULL) {
+			(void)copyinstr(reason_string, text, sizeof(text), &got);
+			/* a reason as long as text, or longer, is copied with no terminator (ENAMETOOLONG) */
+			text[sizeof(text) - 1] = 0;
+		}
+		snprintf(line, sizeof(line), "exec: abort by %s[%d], namespace %u code %#llx: %s\n", proc_best_name(p),
+		    proc_getpid(p), reason_namespace, reason_code, text);
+		loader_log_line(line);
+	}
 
 	KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
 	    proc_getpid(p), reason_namespace,
@@ -1646,6 +1661,17 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, 
 	struct uthread *ut;
 	int error = 0;
 	bool proc_exiting = false;
+
+	/* hakios: an exit by a signal with a reason (a guard exception, code signing...) says which */
+	if (WIFSIGNALED(rv) && exit_reason != OS_REASON_NULL && exit_reason->osr_namespace != 0) {
+		extern void loader_log_line(const char *line);
+		char line[200];
+
+		snprintf(line, sizeof(line), "exec: %s[%d] ends by signal %d, reason namespace %u code %#llx, from %p\n",
+		    proc_best_name(p), proc_getpid(p), WTERMSIG(rv), exit_reason->osr_namespace, exit_reason->osr_code,
+		    (void *)VM_KERNEL_UNSLIDE(__builtin_return_address(0)));
+		loader_log_line(line);
+	}
 
 #if DEVELOPMENT || DEBUG
 	/*

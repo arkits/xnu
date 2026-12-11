@@ -50,6 +50,7 @@
 #include <kdp/kdp_dyld.h> /* dyld_all_image_infos structures */
 
 #include <ipc/ipc_policy.h>
+#include <pexpert/pexpert.h>
 #include <ipc/ipc_service_port.h>
 #include <ipc/port.h>
 
@@ -2030,6 +2031,28 @@ ipc_sec_policy_configs_validate(void)
 }
 STARTUP(TUNABLES, STARTUP_RANK_LAST, ipc_sec_policy_configs_validate);
 #endif /* DEVELOPMENT || DEBUG */
+
+/*
+ * hakios: boot-arg ipc_legacy=1 switches the enforced IPC security policies off, so that an older
+ * Darwin user space (one that predates them, e.g. Darwin 16's launchd and its OOL port arrays) can be run
+ * on this kernel to test the platform. Off by default; the Darwin 26 user space does not need it.
+ */
+__startup_func
+static void
+hakios_ipc_legacy(void)
+{
+	uint32_t legacy = 0;
+
+	if (!PE_parse_boot_argn("ipc_legacy", &legacy, sizeof(legacy)) || legacy == 0) {
+		return;
+	}
+	for (uint32_t i = IPC_SEC_POLICY_NONE + 1; i < IPC_SEC_POLICY_UNKNOWN; i++) {
+		if (ipc_sec_policy_array[i].enforcement_mode == IPC_SEC_POLICY_MODE_ENFORCEMENT) {
+			ipc_sec_policy_array[i].enforcement_mode = IPC_SEC_POLICY_MODE_DISABLED;
+		}
+	}
+}
+STARTUP(TUNABLES, STARTUP_RANK_FIRST, hakios_ipc_legacy);
 
 ipc_sec_policy_config_t*
 ipc_sec_policy_config_get(ipc_sec_policy_t p)
