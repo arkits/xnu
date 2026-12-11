@@ -1567,6 +1567,33 @@ handle_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr,
 	vm_prot_t      fault_type;
 
 	inspect_abort(ESR_ISS(esr), &fault_code, &fault_type);
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	{
+		/*
+		 * The same fault again and again at the same place: the handler "fixed" it and the hardware disagrees
+		 * (seen under QEMU's HVF, where the processors are the host's). Said once per new place, with what the
+		 * handler cannot see in a register dump: the syndrome and the page table entry's walk.
+		 */
+		static uint64_t last_pc, last_far, last_esr;
+		static uint32_t repeats;
+		uint64_t pc = get_saved_state_pc(state);
+
+		if (pc == last_pc && fault_addr == last_far && esr == last_esr) {
+			if (++repeats == 1000) {
+				uint64_t par;
+
+				__asm__ volatile ("at s1e1r, %1; isb; mrs %0, par_el1" : "=r"(par) : "r"(fault_addr));
+				printf("fault loop: pc 0x%llx far 0x%llx esr 0x%llx (fsc 0x%x) 1000 times; AT S1E1R par 0x%llx\n",
+				    pc, (uint64_t)fault_addr, esr, (unsigned)fault_code, par);
+			}
+		} else {
+			last_pc = pc;
+			last_far = fault_addr;
+			last_esr = esr;
+			repeats = 0;
+		}
+	}
+#endif
 	handler(state, esr, fault_addr, fault_code, fault_type, expected_fault_handler);
 }
 

@@ -5,8 +5,12 @@
  * /dev/sd0 (block) and /dev/rsd0 (raw), so the root file system can live on
  * the SD card (boot-arg rd=sd0) instead of a RAM disk.
  *
- * Programmed I/O only: the Pi's Arasan EMMC and QEMU's raspi4b model of it do
- * not advertise SDMA, and PIO needs no cache maintenance or bounce buffers.
+ * Programmed I/O, or ADMA2 when the controller's capabilities offer it. QEMU's
+ * raspi4b controller does not, unless QEMU is built with rpi-xnu's patch
+ * (scripts/build-qemu.sh). With PIO every 32-bit word of a sector is one access
+ * to the data register: cheap under QEMU's instruction translation, but under
+ * HVF each access leaves the guest, and reading the system from the card took
+ * minutes. With ADMA2 a whole request is one command.
  * All register accesses are 32-bit, which the BCM2835-family EMMC requires.
  *
  * Boot-args:
@@ -14,6 +18,9 @@
  *                  controller QEMU's raspi4b wires the SD card to; a real
  *                  Pi 4 uses EMMC2 at 0xFE340000)
  *   sdclk=N        controller base clock in MHz when CAPABILITIES reports 0
+ *   sd_dma=0       programmed I/O even when the controller offers ADMA2. The
+ *                  addresses given to the controller are physical ones, which
+ *                  is right for QEMU; a real Pi 4's EMMC2 has not been tried.
  */
 
 #include <pexpert/arm64/board_config.h>
@@ -35,6 +42,9 @@
 #include <pexpert/pexpert.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern uint64_t kvtophys(vm_offset_t va);
+extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+extern void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
 
 /* Register offsets (all accessed as 32-bit words). */
 #define SD_ARG2         0x00
@@ -53,6 +63,12 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define SD_IRPT_MASK    0x34
 #define SD_IRPT_EN      0x38
 #define SD_CAPS         0x40
+#define SD_ADMA_LO      0x58    /* ADMA system address */
+#define SD_ADMA_HI      0x5C
+
+#define CAPS_ADMA2      (1u << 19)
+#define C0_DMA_ADMA2_32 (2u << 3)       /* host control: DMA select */
+#define C0_DMA_MASK     (3u << 3)
 
 #define ST_CMD_INHIBIT  (1u << 0)
 #define ST_DAT_INHIBIT  (1u << 1)
@@ -82,6 +98,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define CMD_DATA        0x20
 
 /* Transfer mode bits. */
+#define TM_DMA          (1u << 0)
 #define TM_BLKCNT_EN    (1u << 1)
 #define TM_AUTO_CMD12   (1u << 2)
 #define TM_READ         (1u << 4)
@@ -89,6 +106,23 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 #define SD_SECTOR       512u
 #define SD_MAX_CHUNK    128u    /* sectors per command */
+#define SD_DMA_CHUNK    4096u   /* sectors per command with ADMA2 (2 MiB) */
+
+/* ADMA2 descriptor (32-bit addressing). */
+struct adma2_desc {
+	uint16_t attr;
+	uint16_t len;           /* 0 means 65536 */
+	uint32_t addr;
+};
+#define ADMA_VALID      (1u << 0)
+#define ADMA_END        (1u << 1)
+#define ADMA_TRAN       (2u << 4)
+#define ADMA_MAX_LEN    0x10000u
+#define ADMA_DESCS      512     /* 4 KiB: a 2 MiB request in pieces no smaller than 4 KiB */
+
+/* In the kernel's data, which is physically contiguous: 4 KiB aligned, so in one page. */
+static struct adma2_desc sd_adma[ADMA_DESCS] __attribute__((aligned(4096)));
+static bool             sd_dma;
 
 static vm_offset_t      sd_base;
 static int              sd_state;       /* 0 untried, 1 ready, -1 failed */
@@ -336,9 +370,96 @@ sd_card_init(void)
 		return ETIMEDOUT;
 	}
 
-	printf("sd0: %s card, RCA 0x%04x, %llu sectors (%llu MiB)\n",
+	uint32_t want_dma = 1;
+	(void)PE_parse_boot_argn("sd_dma", &want_dma, sizeof(want_dma));
+	sd_dma = want_dma != 0 && (rd(SD_CAPS) & CAPS_ADMA2) != 0;
+	if (sd_dma) {
+		wr(SD_CONTROL0, (rd(SD_CONTROL0) & ~C0_DMA_MASK) | C0_DMA_ADMA2_32);
+	}
+
+	printf("sd0: %s card, RCA 0x%04x, %llu sectors (%llu MiB), %s\n",
 	    sd_hc ? "SDHC/SDXC" : "SDSC", sd_rca, sd_sectors,
-	    (sd_sectors * SD_SECTOR) >> 20);
+	    (sd_sectors * SD_SECTOR) >> 20, sd_dma ? "ADMA2" : "programmed I/O");
+	return 0;
+}
+
+/*
+ * Transfer `count` sectors starting at `lba` with ADMA2: the buffer's pages in a descriptor table, one
+ * command a chunk. Returns ENOTSUP, before touching the controller, if the buffer is not word aligned
+ * or its physical pieces do not fit the table.
+ */
+static int
+sd_xfer_dma(bool is_read, uint64_t lba, uint32_t count, vm_offset_t buf)
+{
+	while (count) {
+		uint32_t n = MIN(count, SD_DMA_CHUNK);
+		uint32_t bytes = n * SD_SECTOR;
+		uint32_t d = 0;
+
+		if (buf & 3) {
+			return ENOTSUP;
+		}
+		for (uint32_t done = 0; done < bytes;) {
+			vm_offset_t va = buf + done;
+			uint32_t piece = MIN(bytes - done, (uint32_t)(PAGE_SIZE - (va & PAGE_MASK)));
+			uint64_t pa = kvtophys(va);
+
+			if (pa == 0 || pa + piece > (1ULL << 32)) {
+				return ENOTSUP;
+			}
+			if (d > 0 && sd_adma[d - 1].addr + (sd_adma[d - 1].len ? sd_adma[d - 1].len : ADMA_MAX_LEN) == pa &&
+			    (sd_adma[d - 1].len ? sd_adma[d - 1].len : ADMA_MAX_LEN) + piece < ADMA_MAX_LEN) {
+				sd_adma[d - 1].len += piece;
+			} else {
+				if (d == ADMA_DESCS) {
+					return ENOTSUP;
+				}
+				sd_adma[d].attr = ADMA_VALID | ADMA_TRAN;
+				sd_adma[d].len = (uint16_t)piece;
+				sd_adma[d].addr = (uint32_t)pa;
+				d++;
+			}
+			done += piece;
+		}
+		sd_adma[d - 1].attr |= ADMA_END;
+		CleanPoC_DcacheRegion((vm_offset_t)sd_adma, d * sizeof(sd_adma[0]));
+		/* written data to memory; read: nothing of ours left in the cache to be written over the card's */
+		if (is_read) {
+			FlushPoC_DcacheRegion(buf, bytes);
+		} else {
+			CleanPoC_DcacheRegion(buf, bytes);
+		}
+
+		uint64_t table = kvtophys((vm_offset_t)sd_adma);
+		uint32_t addr = sd_hc ? (uint32_t)lba : (uint32_t)(lba * SD_SECTOR);
+		uint32_t tm = TM_DMA | TM_BLKCNT_EN | (is_read ? TM_READ : 0);
+		uint32_t idx;
+
+		if (n > 1) {
+			tm |= TM_MULTI | TM_AUTO_CMD12;
+			idx = is_read ? 18 : 25;
+		} else {
+			idx = is_read ? 17 : 24;
+		}
+		wr(SD_ADMA_LO, (uint32_t)table);
+		wr(SD_ADMA_HI, (uint32_t)(table >> 32));
+		/* block size 512, and the SDMA boundary field at its largest (ADMA2 ignores it) */
+		wr(SD_BLKSIZECNT, (n << 16) | (7u << 12) | SD_SECTOR);
+		int err = sd_cmd(idx, addr, RSP_48 | CMD_DATA, tm, NULL);
+		if (err == 0) {
+			err = sd_wait_int(INT_DATA_DONE, 5000000);
+		}
+		if (is_read) {
+			FlushPoC_DcacheRegion(buf, bytes);
+		}
+		if (err) {
+			printf("sd0: ADMA2 %s lba %llu, %u sectors failed (%d)\n", is_read ? "read" : "write", lba, n, err);
+			return err;
+		}
+		lba += n;
+		count -= n;
+		buf += bytes;
+	}
 	return 0;
 }
 
@@ -443,7 +564,13 @@ sd_strategy(buf_t bp)
 
 	bool is_read = (buf_flags(bp) & B_READ) != 0;
 	lck_mtx_lock(&sd_lock);
-	if (((uintptr_t)vaddr & 3) == 0) {
+	err = ENOTSUP;
+	if (sd_dma) {
+		err = sd_xfer_dma(is_read, off / SD_SECTOR, count / SD_SECTOR, (vm_offset_t)vaddr);
+	}
+	if (err != ENOTSUP) {
+		/* done by DMA, or failed */
+	} else if (((uintptr_t)vaddr & 3) == 0) {
 		err = sd_xfer(is_read, off / SD_SECTOR, count / SD_SECTOR, (uint32_t *)(void *)vaddr);
 	} else {
 		/* Unaligned buffer: go a sector at a time through a bounce word buffer. */

@@ -755,7 +755,16 @@
 #define SCTLR_TP2_DEFAULT      0
 #endif
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+/*
+ * SPAN = 1: taking an exception to EL1 leaves PSTATE.PAN as it was. The Pi's Cortex-A72 has no PAN and this kernel
+ * never clears it, but under QEMU's HVF the processors are the Mac's, which have it: with SPAN = 0 every exception
+ * set PAN, and each copy from user memory took a permission fault for ever (esr 0x9600000f in _bcopyin).
+ */
+#define SCTLR_OTHER            (SCTLR_PAN_UNCHANGED)
+#else
 #define SCTLR_OTHER            0
+#endif
 
 #define SCTLR_EL1_REQUIRED \
 	(SCTLR_RESERVED | SCTLR_UCI_ENABLED | SCTLR_nTWE_WFE_ENABLED | SCTLR_DZE_ENABLED | \
