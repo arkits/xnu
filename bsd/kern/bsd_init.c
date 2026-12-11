@@ -282,6 +282,7 @@ extern void bcm2711_irq_test_start(void);
 #endif
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
 extern void tvpi_keys_init(void);
+extern void tvpi_vnet_init(void);
 #endif
 extern void bsd_bufferinit(void);
 extern void throttle_init(void);
@@ -858,6 +859,9 @@ bsd_init(void)
 	bsd_init_kprintf("calling ether_family_init\n");
 	ether_family_init();
 #endif /* ETHER */
+#if defined(ARM64_BOARD_CONFIG_BCM2711) && NETHER > 0
+	tvpi_vnet_init();               /* en0 on QEMU's virtio-net, if there is one */
+#endif
 
 #if NETWORKING
 #if CONTENT_FILTER

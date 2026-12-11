@@ -296,8 +296,8 @@ sd_card_init(void)
 	printf("sd0: SDHCI at 0x%llx caps 0x%08x base clock %u MHz\n", phys, v, sd_base_mhz);
 
 	if (!(rd(SD_STATUS) & ST_CARD_IN)) {
-		printf("sd0: no card present (status 0x%08x)\n", rd(SD_STATUS));
-		return ENXIO;
+		/* A real Pi 4's EMMC2 has no card-detect line (its device tree says broken-cd): try the card anyway. */
+		printf("sd0: card detect says no card (status 0x%08x); trying anyway\n", rd(SD_STATUS));
 	}
 
 	/* 3.3V bus power on, 1-bit bus. */
