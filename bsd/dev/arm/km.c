@@ -23,6 +23,7 @@
 #include <dev/kmreg_com.h>
 #include <pexpert/pexpert.h>
 #include <console/serial_protos.h>
+#include <pexpert/arm64/board_config.h>
 
 extern int      hz;
 
@@ -405,6 +406,13 @@ void
 cons_cinput(char ch)
 {
 	struct tty *tp = km_tty[0];     /* XXX */
+
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	extern bool tvpi_keys_take(char ch);
+	if (tvpi_keys_take(ch)) {       /* /dev/tvpi-keys is open: the keystroke is the window server's */
+		return;
+	}
+#endif
 
 	tty_lock(tp);
 	(*linesw[tp->t_line].l_rint)(ch, tp);

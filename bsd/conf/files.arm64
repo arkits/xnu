@@ -26,3 +26,4 @@ bsd/kern/bsd_stubs.c		standard
 
 bsd/dev/arm/bcm2711_irq_test.c		standard
 bsd/dev/arm/bcm_sdhci.c			standard
+bsd/dev/arm/tvpi_keys.c			standard
