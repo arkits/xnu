@@ -11,7 +11,7 @@
 #
 ######################################################################
 #  ARM_EXTRAS_BASE = [ bcm2711_arm ]
-#  KERNEL_BASE =     [ arm64 bsmall msgb_small config_embedded config_requires_u32_munging ARM_EXTRAS_BASE ]
+#  KERNEL_BASE =     [ arm64 xsmall msgb_small config_embedded config_requires_u32_munging ARM_EXTRAS_BASE ]
 #  KERNEL_RELEASE =  [ KERNEL_BASE release ]
 #  KERNEL_DEV =      [ KERNEL_BASE development mach_assert ]
 #  KERNEL_DEBUG =    [ KERNEL_BASE debug mach_assert ]
