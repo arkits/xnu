@@ -7044,7 +7044,7 @@ SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_in
  * comes from the boot-arg exec_inject= (commas for spaces), or else this default -- the tvOS
  * fixes of userland/libtvpi in the daemons that need them. dyld drops a library that is not there.
  */
-#define EXEC_INJECT_DEFAULT "/usr/local/lib/libtvpi.dylib containermanagerd backboardd PineBoard"
+#define EXEC_INJECT_DEFAULT "/usr/local/lib/libtvpi.dylib containermanagerd backboardd PineBoard lsd"
 
 static void
 exec_inject_boot_default(void)
