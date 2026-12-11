@@ -2729,6 +2729,17 @@ pmap_startup(
 #endif /* defined(__x86_64__) */
 
 
+	/*
+	 * rpi4-tvos: a firmware carve-out inside the managed range (Pi 4: the
+	 * VideoCore memory between the two RAM banks), named by the loader in
+	 * rsvd_base=/rsvd_size=. Its pages stay in the linear vm_pages array but are
+	 * retired, so they are never released to the free list.
+	 */
+	uint64_t rsvd_base = 0, rsvd_size = 0;
+	uint32_t rsvd_pages = 0;
+	(void)PE_parse_boot_argn("rsvd_base", &rsvd_base, sizeof(rsvd_base));
+	(void)PE_parse_boot_argn("rsvd_size", &rsvd_size, sizeof(rsvd_size));
+
 	vm_free_page_lock();
 
 	for (uint32_t i = 0; i < npages && pmap_next_page(&phys_page); i++) {
@@ -2769,6 +2780,12 @@ pmap_startup(
 
 		++vm_pages_count;
 		vm_page_init(vm_page_get(i), phys_page);
+		if (rsvd_size != 0 && ptoa_64(phys_page) >= rsvd_base &&
+		    ptoa_64(phys_page) < rsvd_base + rsvd_size) {
+			vm_page_get(i)->vmp_error = true;   /* retired: not released below */
+			rsvd_pages++;
+			continue;
+		}
 		if (fillval) {
 			fillPage(phys_page, fillval);
 		}
@@ -2778,6 +2795,9 @@ pmap_startup(
 	}
 
 	vm_page_pages = vm_pages_count; /* used to report to user space */
+	if (rsvd_pages) {
+		printf("pmap_startup: retired %u reserved pages at 0x%llx\n", rsvd_pages, rsvd_base);
+	}
 
 	if (!vm_himemory_mode) {
 		for (uint32_t i = npages; i-- > 0;) {
