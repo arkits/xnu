@@ -84,6 +84,8 @@ enum {
 #define SWAP26_SHIFT            0x48                    /* ... with these fields that much further on */
 #define SWAP_LAYERS             4
 
+extern "C" void user_call_trace(const char *what);   /* osfmk/arm64/user_exception_trace.c */
+
 #define kFBNotifyVSync          5
 #define kFBNotifyTypes          8
 #define kFBRefreshHz            60                      /* matches the 60 Hz hardware scanout left by DisplayDxe; overridable via fb_hz */
@@ -234,6 +236,15 @@ swapQueue(void)
  * touch takes to show (tools/latency.py; the touch's own lines: bsd/dev/board/input.c).
  */
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
+/*
+ * Boot-arg fb_vsync_keep (default 1): refreshes go on being told to the window server after it turns them off.
+ * tvOS' CoreAnimation (IOMFBServer) renders only from its vsync callback. It turns the refreshes off once a few have
+ * found nothing due, and turns them on again only for an update due before the one it still has pending. Under QEMU
+ * the refreshes arrive late, so a pending update outlived the refreshes that should have drawn it, and no later
+ * update turned them back on: the screen kept its last frame forever. The callback takes refreshes it did not ask for
+ * (with nothing left to count down it does not turn anything off) and draws whatever has come due. 0: as asked.
+ */
+static TUNABLE(uint32_t, gVSyncKeep, "fb_vsync_keep", 1);
 /* boot-arg fb_fps (1, the default): a line a second while something moves, the frames shown in it ("fps:") */
 static TUNABLE(uint32_t, gFps, "fb_fps", 1);
 /*
@@ -3036,8 +3047,19 @@ IOMobileFramebufferUserClient::vsync(void)
 		args[1] = now >> 32;
 		args[2] = (uint32_t) now;
 		args[3] = now >> 32;
-		args[4] = (uint32_t) fVSyncCount;
-		args[5] = fVSyncCount >> 32;
+		/*
+		 * The third value is the refresh period in mach ticks, not a count: tvOS' CoreAnimation
+		 * (IOMFBServer::vsync_callback) takes the second value plus the third as the time of the next refresh,
+		 * and renders an update only if that is not before the time it is due. With the count there, the next
+		 * refresh always looked like now, every update one frame away, and nothing was drawn after the boot logo.
+		 */
+		uint64_t period = gPanel.ok ? gPanel.period : 0;
+
+		if (period == 0) {
+			nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+		}
+		args[4] = (uint32_t) period;
+		args[5] = period >> 32;
 		send = true;
 		armVSync();
 		/*
@@ -3092,7 +3114,6 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	return result;
 }
 
-extern "C" void user_call_trace(const char *what);
 
 IOReturn
 IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArguments * args)
@@ -3208,6 +3229,15 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			return kIOReturnBadArgument;
 		}
 		IOLockLock(fLock);
+		if (in[2] == kFBNotifyVSync && in[0] == 0 && gVSyncKeep && fCallbacks[kFBNotifyVSync] != 0) {
+			static int told;
+
+			if (told++ == 0) {
+				printf("MiniIOMobileFramebuffer: the window server turns refreshes off: kept on (fb_vsync_keep)\n");
+			}
+			IOLockUnlock(fLock);
+			return kIOReturnSuccess;
+		}
 		fCallbacks[in[2]] = in[0];
 		fRefcons[in[2]] = in[1];
 		if (in[2] == kFBNotifyVSync && gTouchLat) {
