@@ -115,8 +115,14 @@
  * Upper limit on how many pages can be consumed by bootstrap page tables
  */
 #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
-#else /* defined(ARM_LARGE_MEMORY) */
-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+#elif defined(ARM64_BOARD_CONFIG_BCM)
+/*
+ * Raspberry Pi: the loader hands XNU up to 3 GB (a 4 or 8 GB Pi 4). The
+ * V=P and KVA bootstrap maps each need 1 L1 plus up to 5 L2 pages for that
+ * with the worst-case slide; 8 pages (sized for 2 GB) overflowed into the
+ * next variable and arm_vm_init died on an empty L1 entry.
+ */
+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
 #endif /* defined(ARM_LARGE_MEMORY) */
 
 typedef uint64_t tt_entry_t; /* translation table entry type */
