@@ -45,6 +45,14 @@ static _Atomic uint64_t gic_timer_count[BCM2711_GIC_MAX_CPUS];
 static _Atomic uint64_t gic_ipi_count[BCM2711_GIC_MAX_CPUS];
 static _Atomic uint64_t gic_spurious;
 static _Atomic uint64_t gic_unowned;
+/*
+ * QEMU's raspi4b shows XNU the GIC-400 as a single security state: the group
+ * registers are writable and GICC_CTLR has the secure layout. A real Pi 4
+ * runs XNU in the Non-secure world (the firmware's armstub puts every
+ * interrupt in Group 1 first), so GICD_IGROUPR reads as zero and ignores
+ * writes, and GICC_CTLR keeps only EnableGrp1 (bit 0) and EOImodeNS (bit 9).
+ */
+static bool gic_nonsecure_view;
 
 static inline uint32_t
 gic_read32(vm_offset_t base, vm_offset_t offset)
@@ -221,17 +229,29 @@ bcm2711_gic_validate_cpu(void)
 	uint32_t cpu = bcm2711_gic_current_cpu();
 	uint32_t target = *(volatile uint8_t *)(gic_distributor_base + GICD_ITARGETSR);
 	uint32_t required = (1U << BCM2711_GIC_IPI) | (1U << BCM2711_GIC_TIMER);
+	uint32_t ctlr = gic_read32(gic_cpu_interface_base, GICC_CTLR);
+	bool ctlr_ok = gic_nonsecure_view ? (ctlr & 0x201U) == 1U : (ctlr & 0x607U) == 7U;
 	if (cpu >= BCM2711_GIC_MAX_CPUS || target == 0 || (target & (target - 1)) ||
 	    target != os_atomic_load(&gic_targets[cpu], acquire) ||
-	    (gic_read32(gic_distributor_base, GICD_IGROUPR) & required) != required ||
+	    (!gic_nonsecure_view &&
+	    (gic_read32(gic_distributor_base, GICD_IGROUPR) & required) != required) ||
 	    (gic_read32(gic_distributor_base, GICD_ISENABLER) & required) != required ||
 	    *(volatile uint8_t *)(gic_distributor_base + GICD_IPRIORITYR) != 0x40 ||
 	    *(volatile uint8_t *)(gic_distributor_base + GICD_IPRIORITYR + BCM2711_GIC_TIMER) != 0x60 ||
 	    (gic_read32(gic_distributor_base, GICD_ICFGR + 4) & (2U << 22)) != 0 ||
 	    (gic_read32(gic_cpu_interface_base, GICC_PMR) & 0xf0) != 0xf0 ||
-	    (gic_read32(gic_cpu_interface_base, GICC_CTLR) & 0x607) != 7 ||
+	    !ctlr_ok ||
 	    gic_read32(gic_cpu_interface_base, GICC_BPR) > 3) {
-		panic("BCM2711: invalid banked GIC state on CPU %u target 0x%x", cpu, target);
+		panic("BCM2711: invalid banked GIC state on CPU %u target 0x%x: %s view group 0x%x "
+		    "enable 0x%x pri 0x%x/0x%x cfg 0x%x pmr 0x%x ctlr 0x%x bpr 0x%x", cpu, target,
+		    gic_nonsecure_view ? "non-secure" : "single-security",
+		    gic_read32(gic_distributor_base, GICD_IGROUPR),
+		    gic_read32(gic_distributor_base, GICD_ISENABLER),
+		    *(volatile uint8_t *)(gic_distributor_base + GICD_IPRIORITYR),
+		    *(volatile uint8_t *)(gic_distributor_base + GICD_IPRIORITYR + BCM2711_GIC_TIMER),
+		    gic_read32(gic_distributor_base, GICD_ICFGR + 4),
+		    gic_read32(gic_cpu_interface_base, GICC_PMR), ctlr,
+		    gic_read32(gic_cpu_interface_base, GICC_BPR));
 	}
 	for (unsigned int other = 0; other < BCM2711_GIC_MAX_CPUS; other++) {
 		if (other != cpu && os_atomic_load(&gic_targets[other], acquire) == target) {
@@ -263,6 +283,13 @@ bcm2711_gic_init_cpu(void)
 		gic_write32(gic_distributor_base, GICD_CPENDSGIR + reg * 4, 0xffffffffU);
 	}
 	gic_write32(gic_distributor_base, GICD_IGROUPR, 0xffffffffU);
+	gic_sync();
+	if (gic_read32(gic_distributor_base, GICD_IGROUPR) == 0) {
+		if (!gic_nonsecure_view) {
+			printf("BCM2711: GIC in its Non-secure view (real Pi 4 firmware)\n");
+		}
+		gic_nonsecure_view = true;      /* RAZ/WI: see gic_nonsecure_view */
+	}
 	for (unsigned int intid = 0; intid < 32; intid += 4) {
 		gic_write32(gic_distributor_base, GICD_IPRIORITYR + intid, 0xa0a0a0a0U);
 	}
