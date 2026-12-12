@@ -7179,6 +7179,15 @@ vm_page_copy(
 
 	dest_m->vmp_error = VMP_ERROR_GET(src_m); /* sliding src_m might have failed... */
 	pmap_copy_page(VM_PAGE_GET_PHYS_PAGE(src_m), VM_PAGE_GET_PHYS_PAGE(dest_m), options);
+#if defined(BCM2711) || defined(BCM2712)
+	/*
+	 * The copy may hold code (copy-on-write of a text page) that a 4 KiB
+	 * user map executes without a fresh first-exec fault. The Cortex-A72
+	 * instruction fetch does not see the data cache: clean it to PoU and
+	 * invalidate the instruction cache for the destination now.
+	 */
+	pmap_sync_page_data_phys(VM_PAGE_GET_PHYS_PAGE(dest_m));
+#endif
 }
 
 #if MACH_ASSERT

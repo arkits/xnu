@@ -3537,6 +3537,17 @@ vm_fault_enter_set_mapped(
 	vm_prot_t fault_type)
 {
 	bool page_needs_sync = false;
+#if defined(BCM2711) || defined(BCM2712)
+	/*
+	 * Cortex-A72/A76 instruction fetch does not see the data cache
+	 * (CTR_EL0.IDC/DIC = 0). A page's contents can change after its first
+	 * executable mapping (copy-on-write copies, reused pages), so clean
+	 * and invalidate on every executable mapping, not just the first.
+	 */
+	if (prot & VM_PROT_EXECUTE) {
+		page_needs_sync = true;
+	}
+#endif
 	/*
 	 * NOTE: we may only hold the vm_object lock SHARED
 	 * at this point, so we need the phys_page lock to
