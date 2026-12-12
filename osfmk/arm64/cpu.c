@@ -932,8 +932,23 @@ cpu_start(int cpu)
 
 		configure_coresight_registers(cpu_data_ptr);
 
+#if defined(BCM2711) || defined(BCM2712)
+		/*
+		 * The MMU-off reset vector scans every CpuDataEntries slot and reads
+		 * each registered CPU's cpu_phys_id, not just its own. Publish all
+		 * of them: CPU 0's entry and data are otherwise never cleaned.
+		 */
+		flush_dcache((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries), FALSE);
+		for (unsigned int i = 0; i < MAX_CPUS; i++) {
+			if (CpuDataEntries[i].cpu_data_vaddr != NULL) {
+				flush_dcache((vm_offset_t)CpuDataEntries[i].cpu_data_vaddr,
+				    sizeof(cpu_data_t), FALSE);
+			}
+		}
+#else
 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
+#endif
 #if CONFIG_SPTM
 		/**
 		 * On SPTM devices, CTRR is configured entirely by the SPTM. Due to this, this logic
