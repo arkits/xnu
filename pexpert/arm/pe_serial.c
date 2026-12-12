@@ -668,7 +668,9 @@ pl011_uart_transmit_ready(void)
  * mapped (right after arm_vm_init) until the video console is created, draw
  * everything sent to the UART on the boot framebuffer too, below the
  * loader's lines, in white on black (opaque: the Pi 4's HVS honours alpha).
- * The ACT LED goes on when this starts. PE_create_console() turns it off.
+ * The ACT LED goes on when this starts. Mirroring stops once the video
+ * console has painted a screenful of its own (vc_paint_char), so a
+ * failure inside the console's own start still shows here.
  */
 extern unsigned char iso_font[];
 static volatile uint32_t *tvpi_early_fb;
@@ -735,16 +737,22 @@ tvpi_early_fb_setup(void)
 	}
 }
 
+void tvpi_early_fb_note(const char *msg);
+void
+tvpi_early_fb_note(const char *msg)
+{
+	if (tvpi_early_fb_on) {
+		while (*msg) {
+			tvpi_early_fb_putc((uint8_t)*msg++);
+		}
+	}
+}
+
+/* The video console has drawn on its own: stop mirroring. */
 void tvpi_early_fb_stop(void);
 void
 tvpi_early_fb_stop(void)
 {
-	if (tvpi_early_fb_on) {
-		const char *bye = "XNU: video console starting\n";
-		while (*bye) {
-			tvpi_early_fb_putc((uint8_t)*bye++);
-		}
-	}
 	tvpi_early_fb_on = false;
 }
 #endif

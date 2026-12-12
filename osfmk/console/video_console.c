@@ -1633,6 +1633,17 @@ vc_paint_char(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
 		    attrs_previous);
 		break;
 	}
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	/* Real-Pi bring-up: the early serial mirror (pe_serial.c) gives way once
+	 * this console has painted a few lines of its own. */
+	{
+		extern void tvpi_early_fb_stop(void);
+		static unsigned int painted;
+		if (++painted == 400) {
+			tvpi_early_fb_stop();
+		}
+	}
+#endif
 }
 
 static void
@@ -2860,8 +2871,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
 			gc_acquired = TRUE;
 		} else {
 			if (makeMapping) {
-#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM
+#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM)
 				/*
+				 * (Raspberry Pi: the console scrolls with bcopy, whose unaligned
+				 * and paired accesses fault on Device memory on a real Cortex-A72;
+				 * QEMU never checks. Normal non-cacheable is what Linux uses too.)
+				 *
 				 * Framebuffers would normally use VM_WIMG_RT, which
 				 * io_map doesn't support.  However this buffer is set up
 				 * by the bootloader and doesn't require D$ cleaning, so
