@@ -9,7 +9,9 @@
 #define __ARM_VMSA__ 8
 #define __ARM_VFP__ 4
 #define __ARM_COHERENT_CACHE__ 1
-#define __ARM_COHERENT_IO__ 1
+/* Do not define __ARM_COHERENT_IO__: it compiles flush_dcache() out, and an
+ * MMU-off Cortex-A72 secondary cannot observe dirty cache lines. XNU must
+ * issue real PoC cleans when publishing CPU reset data (as on BCM2712). */
 #define __ARM_IC_NOALIAS_ICACHE__ 1
 #define __ARM_DEBUG__ 7
 #define __ARM_ENABLE_SWAP__ 1
