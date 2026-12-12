@@ -662,11 +662,103 @@ pl011_uart_transmit_ready(void)
 	return uartfr.txff != 1;
 }
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+/*
+ * Real-Pi 4 bring-up without a serial cable: from the moment the UART is
+ * mapped (right after arm_vm_init) until the video console is created, draw
+ * everything sent to the UART on the boot framebuffer too, below the
+ * loader's lines, in white on black (opaque: the Pi 4's HVS honours alpha).
+ * The ACT LED goes on when this starts. PE_create_console() turns it off.
+ */
+extern unsigned char iso_font[];
+static volatile uint32_t *tvpi_early_fb;
+static uint32_t tvpi_fb_stride, tvpi_fb_cols, tvpi_fb_rows, tvpi_fb_col, tvpi_fb_row;
+static bool tvpi_early_fb_on;
+
+static void
+tvpi_early_fb_clear_row(uint32_t row)
+{
+	volatile uint32_t *line = tvpi_early_fb + (uint64_t)row * 16 * tvpi_fb_stride;
+	for (uint64_t p = 0; p < (uint64_t)16 * tvpi_fb_stride; p++) {
+		line[p] = 0xFF000000U;
+	}
+}
+
+static void
+tvpi_early_fb_putc(uint8_t c)
+{
+	if (c == '\r') {
+		tvpi_fb_col = 0;
+		return;
+	}
+	if (c == '\n' || tvpi_fb_col >= tvpi_fb_cols) {
+		tvpi_fb_col = 0;
+		tvpi_fb_row = tvpi_fb_row + 1 >= tvpi_fb_rows ? 10 : tvpi_fb_row + 1;
+		tvpi_early_fb_clear_row(tvpi_fb_row);
+		if (c == '\n') {
+			return;
+		}
+	}
+	const unsigned char *glyph = &iso_font[c * 16];
+	volatile uint32_t *cell = tvpi_early_fb + (uint64_t)tvpi_fb_row * 16 * tvpi_fb_stride + tvpi_fb_col * 8;
+	for (int y = 0; y < 16; y++) {
+		for (int x = 0; x < 8; x++) {
+			cell[(uint64_t)y * tvpi_fb_stride + x] = ((glyph[y] >> x) & 1) ? 0xFFFFFFFFU : 0xFF000000U;
+		}
+	}
+	tvpi_fb_col++;
+}
+
+static void
+tvpi_early_fb_setup(void)
+{
+	PE_Video *v = &PE_state.video;
+	uint64_t phys = v->v_baseAddr & ~3UL;
+	if (phys == 0 || v->v_depth != 32 || v->v_rowBytes == 0 || v->v_height < 16 * 12) {
+		return;
+	}
+	tvpi_early_fb = (volatile uint32_t *)ml_io_map_wcomb(phys, round_page(v->v_rowBytes * v->v_height));
+	tvpi_fb_stride = (uint32_t)(v->v_rowBytes / 4);
+	tvpi_fb_cols = (uint32_t)(v->v_width / 8);
+	tvpi_fb_rows = (uint32_t)(v->v_height / 16);
+	tvpi_fb_row = 9;                /* below the loader's lines */
+	tvpi_fb_col = 0;
+	tvpi_early_fb_on = true;
+	tvpi_early_fb_putc('\n');
+
+	volatile uint32_t *gpio = (volatile uint32_t *)ml_io_map(0xFE200000UL, PAGE_SIZE);
+	gpio[0x10 / 4] = (gpio[0x10 / 4] & ~(7U << 6)) | (1U << 6);
+	gpio[0x20 / 4] = 1U << 10;      /* ACT LED on */
+	const char *hello = "XNU: UART mapped; mirroring the serial console here\n";
+	while (*hello) {
+		tvpi_early_fb_putc((uint8_t)*hello++);
+	}
+}
+
+void tvpi_early_fb_stop(void);
+void
+tvpi_early_fb_stop(void)
+{
+	if (tvpi_early_fb_on) {
+		const char *bye = "XNU: video console starting\n";
+		while (*bye) {
+			tvpi_early_fb_putc((uint8_t)*bye++);
+		}
+	}
+	tvpi_early_fb_on = false;
+}
+#endif
+
 static void
 pl011_uart_transmit_data(uint8_t c)
 {
 	uartdr_t uartdr = { .data = c };
 	pl011_registers->uartdr.raw = uartdr.raw;
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	if (tvpi_early_fb_on) {
+		tvpi_early_fb_putc(c);
+	}
+#endif
 }
 
 static unsigned int
@@ -822,6 +914,9 @@ pl011_uart_setup(const DeviceTreeNode *const devicetree_node)
 
 	// Register the PL011 UART serial driver.
 	register_serial_functions(&pl011_uart_serial_functions);
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	tvpi_early_fb_setup();
+#endif
 }
 
 #endif /* PL011_UART */

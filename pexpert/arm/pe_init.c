@@ -543,9 +543,16 @@ PE_init_platform(boolean_t vm_initialized, void *args)
 	}
 }
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+extern void tvpi_early_fb_stop(void);
+#endif
+
 void
 PE_create_console(void)
 {
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	tvpi_early_fb_stop();
+#endif
 	/*
 	 * Check the head of VRAM for a panic log saved on last panic.
 	 * Do this before the VRAM is trashed.
