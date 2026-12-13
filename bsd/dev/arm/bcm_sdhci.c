@@ -14,6 +14,7 @@
  * All register accesses are 32-bit, which the BCM2835-family EMMC requires.
  *
  * Boot-args:
+ *   usbroot=1      use the USB stick HFSX partition instead of SD (2 for QEMU xHCI)
  *   sdhci=0x...    controller physical base (default 0xFE300000, the EMMC
  *                  controller QEMU's raspi4b wires the SD card to; a real
  *                  Pi 4 uses EMMC2 at 0xFE340000)
@@ -511,13 +512,18 @@ sd_xfer(bool is_read, uint64_t lba, uint32_t count, uint32_t *buf)
 	return 0;
 }
 
+#include "bcm_usb_root.h"
+
 static int
 sd_ensure_ready(void)
 {
 	int ret;
 	lck_mtx_lock(&sd_lock);
 	if (sd_state == 0) {
-		sd_state = sd_card_init() == 0 ? 1 : -1;
+		uint32_t usb = 0;
+		(void)PE_parse_boot_argn("usbroot", &usb, sizeof(usb));
+		int err = usb ? ux_init(usb == 2) : sd_card_init();
+		sd_state = err == 0 ? 1 : -1;
 	}
 	ret = sd_state == 1 ? 0 : ENXIO;
 	lck_mtx_unlock(&sd_lock);
@@ -565,7 +571,9 @@ sd_strategy(buf_t bp)
 	bool is_read = (buf_flags(bp) & B_READ) != 0;
 	lck_mtx_lock(&sd_lock);
 	err = ENOTSUP;
-	if (sd_dma) {
+	if (ux_active) {
+		err = ux_xfer(is_read, off / SD_SECTOR, count / SD_SECTOR, vaddr);
+	} else if (sd_dma) {
 		err = sd_xfer_dma(is_read, off / SD_SECTOR, count / SD_SECTOR, (vm_offset_t)vaddr);
 	}
 	if (err != ENOTSUP) {
@@ -659,6 +667,12 @@ sd_ioctl(dev_t dev, u_long cmd, caddr_t data, int is_char)
 		return 0;
 	case DKIOCSYNCHRONIZE:
 	case DKIOCSYNCHRONIZECACHE:
+		if (ux_active) {
+			lck_mtx_lock(&sd_lock);
+			int err = ux_flush();
+			lck_mtx_unlock(&sd_lock);
+			return err;
+		}
 		return 0;
 	default:
 		return ENOTTY;

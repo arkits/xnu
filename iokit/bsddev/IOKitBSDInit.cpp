@@ -863,11 +863,11 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	}
 
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
-	/* rd=sd0: root on the SD card through the bcm_sdhci block driver. */
+	/* rd=sd0 selects the Pi disk driver. usbroot selects its USB transport. */
 	if (strcmp(rdBootVar, "sd0") == 0) {
 		*root = bcm_sdhci_root_dev();
 		if (*root < 0) {
-			panic("IOFindBSDRoot: rd=sd0 but the SD card could not be initialised");
+			panic("IOFindBSDRoot: rd=sd0 but the Pi root disk could not be initialised");
 		}
 		OSSafeReleaseNULL(matching);
 		strlcpy(rootName, "sd0", rootNameSize);
