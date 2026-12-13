@@ -39,6 +39,7 @@
 #include <miscfs/devfs/devfs.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/thread.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 
@@ -524,6 +525,9 @@ sd_ensure_ready(void)
 		(void)PE_parse_boot_argn("usbroot", &usb, sizeof(usb));
 		int err = usb ? ux_init(usb == 2) : sd_card_init();
 		sd_state = err == 0 ? 1 : -1;
+		if (usb && err == 0) {
+			ux_kbd_start();
+		}
 	}
 	ret = sd_state == 1 ? 0 : ENXIO;
 	lck_mtx_unlock(&sd_lock);

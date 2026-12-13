@@ -1,7 +1,8 @@
 /*
  * Polled BCM2711 USB root transport. Included by bcm_sdhci.c so the two
  * mutually exclusive root transports share the BSD disk and its mutex.
- * One directly attached SuperSpeed SCSI transparent bulk-only device.
+ * One directly attached SuperSpeed SCSI transparent bulk-only device, and a boot-protocol
+ * keyboard on another port or behind a USB 2.0 hub (bcm_usb_kbd.h).
  * All DMA is to private, cache-line isolated buffers, below 1 GiB.
  */
 #define UX_PAGE 4096
@@ -29,6 +30,10 @@ static struct {
 	struct ux_ring cmd, control, rx, tx;
 	uint32_t mail[16];
 	uint8_t cbw[64], csw[64], desc[1024];
+	/* bcm_usb_kbd.h: a hub's and a keyboard's device contexts and rings, and the report buffer. */
+	uint32_t kout[2][UX_PAGE / 4] __attribute__((aligned(UX_PAGE)));
+	struct ux_ring hctl, kctl, kint;
+	uint8_t kreport[64] __attribute__((aligned(64)));
 	uint8_t pages[32][UX_PAGE] __attribute__((aligned(UX_PAGE)));
 	uint8_t bounce[2 * 65536];
 } ux __attribute__((aligned(UX_PAGE)));
@@ -36,7 +41,11 @@ static struct {
 static vm_offset_t ux_op, ux_db, ux_ir;
 static uint8_t *ux_data;
 static unsigned ux_evt, ux_ccs, ux_slot, ux_in, ux_out, ux_tag;
+static unsigned ux_stride, ux_ports, ux_dport;   /* context size in words, root ports, the stick's port */
 static bool ux_active, ux_failed;
+/* The keyboard's interrupt endpoint (0: none) and its last completion, taken off the event ring by whoever drains it. */
+static unsigned ux_kslot, ux_kdci, ux_kcode, ux_klen;
+static bool ux_kdone;
 
 static uint64_t
 ux_pa(const void *p)
@@ -186,66 +195,133 @@ ux_queue(struct ux_ring *r, uint64_t addr, uint32_t status, uint32_t flags)
 	}
 }
 
+static void
+ux_doorbell(unsigned slot, unsigned target)
+{
+	ux_write(ux_db + slot * 4, target);
+}
+
+/* Take the next event off the ring, if there is one. */
+static bool
+ux_event(uint32_t *status, uint32_t *flags)
+{
+	struct ux_trb *t = &ux.event[ux_evt];
+	ux_sync(t, sizeof(*t));
+	uint32_t f = t->flags;
+	if ((f & 1) != ux_ccs) {
+		return false;
+	}
+	*status = t->status;
+	*flags = f;
+	if (++ux_evt == UX_TRBS) {
+		ux_evt = 0;
+		ux_ccs ^= 1;
+	}
+	ux_ptr(ux_ir + 24, ux_pa(&ux.event[ux_evt]) | 8);
+	return true;
+}
+
+/*
+ * Events nobody waits for: port changes, the keyboard's interrupt transfers (kept for the
+ * keyboard thread), and late transfer events of the hub or keyboard. True if consumed.
+ */
+static bool
+ux_event_async(uint32_t status, uint32_t flags, unsigned waiting_slot)
+{
+	unsigned type = (flags >> 10) & 63, slot = flags >> 24;
+	if (type == 34) {
+		return true;
+	}
+	if (type == 32 && ux_kslot && slot == ux_kslot && ((flags >> 16) & 31) == ux_kdci) {
+		ux_kdone = true;
+		ux_kcode = status >> 24;
+		ux_klen = status & 0xffffff;
+		return true;
+	}
+	return type == 32 && slot != ux_slot && slot != waiting_slot;
+}
+
+/*
+ * Wait for a command's completion (target 0) or a transfer's on slot/target. A failure is fatal
+ * for the disk (fatal: no more transfers at all); the keyboard's are not.
+ */
+static bool
+ux_wait_event(unsigned slot, unsigned target, bool fatal, unsigned *slot_out)
+{
+	for (unsigned i = 0; i < 500000; i++) {
+		uint32_t status, flags;
+		if (!ux_event(&status, &flags)) {
+			if (i > 32) {
+				delay(10);
+			}
+			continue;
+		}
+		if (ux_event_async(status, flags, slot)) {
+			continue;
+		}
+		uint32_t code = status >> 24, type = (flags >> 10) & 63;
+		if (type != (target ? 32U : 33U) || code != 1 ||
+		    (target && (((flags >> 16) & 31) != target || flags >> 24 != slot))) {
+			printf("usbroot: event type %u code %u ep %u flags %x\n", type, code, target, flags);
+			if (fatal) {
+				ux_failed = true;
+			}
+			return false;
+		}
+		if (slot_out) {
+			*slot_out = flags >> 24;
+		}
+		return true;
+	}
+	printf("usbroot: event timeout ep %u status %x\n", target, ux_read(ux_op + 4));
+	if (fatal) {
+		ux_failed = true;
+	}
+	return false;
+}
+
+/* A command (endpoint 0) or a transfer on the stick's endpoint. */
 static bool
 ux_submit(unsigned endpoint, unsigned *slot)
 {
 	if (ux_failed) {
 		return false;
 	}
-	ux_write(ux_db + (endpoint ? ux_slot * 4 : 0), endpoint);
-	for (unsigned i = 0; i < 500000; i++) {
-		struct ux_trb *t = &ux.event[ux_evt];
-		ux_sync(t, sizeof(*t));
-		uint32_t flags = t->flags;
-		if ((flags & 1) != ux_ccs) {
-			if (i > 32) {
-				delay(10);
-			}
-			continue;
-		}
-		uint32_t code = t->status >> 24, type = (flags >> 10) & 63;
-		if (++ux_evt == UX_TRBS) {
-			ux_evt = 0;
-			ux_ccs ^= 1;
-		}
-		ux_ptr(ux_ir + 24, ux_pa(&ux.event[ux_evt]) | 8);
-		if (type == 34) {
-			continue; /* port change */
-		}
-		if (type != (endpoint ? 32U : 33U) || code != 1 ||
-		    (endpoint && (((flags >> 16) & 31) != endpoint || flags >> 24 != ux_slot))) {
-			printf("usbroot: event type %u code %u ep %u flags %x\n", type, code, endpoint, flags);
-			ux_failed = true;
-			return false;
-		}
-		if (slot) {
-			*slot = flags >> 24;
-		}
-		return true;
-	}
-	printf("usbroot: event timeout ep %u status %x\n", endpoint, ux_read(ux_op + 4));
-	ux_failed = true;
-	return false;
+	ux_doorbell(endpoint ? ux_slot : 0, endpoint);
+	return ux_wait_event(endpoint ? ux_slot : 0, endpoint, true, slot);
 }
 
+/* A control transfer on slot's endpoint 0 through ring r. IN data lands in ux.desc. */
 static bool
-ux_control(uint8_t request, uint16_t value, unsigned length)
+ux_ctl(unsigned slot, struct ux_ring *r, bool fatal, uint8_t type, uint8_t request, uint16_t value,
+    uint16_t index, unsigned length)
 {
-	uint64_t setup = (length ? 0x80U : 0U) | ((uint64_t)request << 8) |
-	    ((uint64_t)value << 16) | ((uint64_t)length << 48);
-	ux_queue(&ux.control, setup, 8, UX_TYPE(2) | 64 | (length ? 3U << 16 : 0));
+	if (ux_failed) {
+		return false;
+	}
+	uint64_t setup = type | ((uint64_t)request << 8) | ((uint64_t)value << 16) |
+	    ((uint64_t)index << 32) | ((uint64_t)length << 48);
+	ux_queue(r, setup, 8, UX_TYPE(2) | 64 | (length ? 3U << 16 : 0));
 	if (length) {
 		ux_sync(ux.desc, length);
-		ux_queue(&ux.control, ux_pa(ux.desc), length, UX_TYPE(3) | (1U << 16));
+		ux_queue(r, ux_pa(ux.desc), length, UX_TYPE(3) | (1U << 16));
 	}
-	ux_queue(&ux.control, 0, 0, UX_TYPE(4) | UX_IOC | (length ? 0 : 1U << 16));
-	if (!ux_submit(1, NULL)) {
+	ux_queue(r, 0, 0, UX_TYPE(4) | UX_IOC | (length ? 0 : 1U << 16));
+	ux_doorbell(slot, 1);
+	if (!ux_wait_event(slot, 1, fatal, NULL)) {
 		return false;
 	}
 	if (length) {
 		ux_sync(ux.desc, length);
 	}
 	return true;
+}
+
+/* Standard requests to the stick: IN when there is data. */
+static bool
+ux_control(uint8_t request, uint16_t value, unsigned length)
+{
+	return ux_ctl(ux_slot, &ux.control, true, length ? 0x80 : 0, request, value, 0, length);
 }
 
 static void
@@ -277,7 +353,7 @@ ux_enumerate(bool simulated)
 	}
 	uint32_t version = ux_read(cap), params = ux_read(cap + 4);
 	uint32_t hcs2 = ux_read(cap + 8);
-	unsigned stride = (ux_read(cap + 16) & 4) ? 16 : 8;
+	unsigned stride = ux_stride = (ux_read(cap + 16) & 4) ? 16 : 8;
 	unsigned scratch = ((hcs2 >> 27) & 31) | ((hcs2 >> 16) & 0x3e0);
 	printf("usbroot: xHCI %x ports %u scratch %u\n", version, params >> 24, scratch);
 	if ((version >> 16) < 0x96 || (version >> 16) > 0x120 || scratch > 32 ||
@@ -308,7 +384,7 @@ ux_enumerate(bool simulated)
 	ux.erst[1] = UX_TRBS;
 	ux_ccs = 1;
 	ux_sync(&ux, sizeof(ux));
-	ux_write(ux_op + 56, 1);
+	ux_write(ux_op + 56, MIN(params & 255, 4U));   /* slots: the stick, a hub, a keyboard, one spare */
 	ux_ptr(ux_op + 48, ux_pa(ux.dcbaa));
 	ux_ptr(ux_op + 24, ux_ring_start(&ux.cmd));
 	ux_write(ux_ir + 8, 1);
@@ -338,6 +414,8 @@ ux_enumerate(bool simulated)
 		return false;
 	}
 	printf("usbroot: SuperSpeed port %u\n", port);
+	ux_ports = params >> 24;
+	ux_dport = port;
 	ux_queue(&ux.cmd, 0, 0, UX_TYPE(9));
 	if (!ux_submit(0, &ux_slot) || ux_slot != 1) {
 		return false;
@@ -533,3 +611,5 @@ ux_xfer(bool read, uint64_t lba, unsigned count, void *buf)
 	}
 	return 0;
 }
+
+#include "bcm_usb_kbd.h"
