@@ -1398,7 +1398,7 @@ jobsTell(void)
 			gStat.submits = gStat.submitUs = gStat.submitMostUs = gStat.idleStarts = gStat.idleLagUs = gStat.idleLagMostUs = 0;
 		}
 		if (gStat.surfaces != 0 || gStat.surfacesRefused != 0) {
-			hakios_tl("v3d: surfaces: %llu made buffers, %llu refused; %llu times named by a job; %llu jobs waited for the display\n",
+			hakios_tl("v3d: surfaces: %llu made buffers, %llu refused; %llu times named by a job; %llu jobs named one on the screen\n",
 			    gStat.surfaces, gStat.surfacesRefused, gStat.surfaceJobs, gStat.shownWaits);
 		}
 		if (gStat.made != 0 || gStat.reused != 0) {
@@ -1438,9 +1438,28 @@ shownSubmit(void)
 
 /*
  * Without gLock: a surface among the job's buffers that the display's driver is showing or copying to the screen
- * right now (MiniIOSurface's shownReading) is waited for, 20 ms at most, so that what is on the screen is one frame
- * and not rows of two. Here and not in submit(): the program that handed the job in goes on meanwhile.
+ * right now (MiniIOSurface's shownReading). Waited for (20 ms at most, so that what is on the screen is one frame and
+ * not rows of two) only with the boot-arg v3d_shownwait=1; counted either way.
+ *
+ * Why not by default: the only such jobs are libtvpi's copies of a frame into the display surface (copy_iosurface by
+ * the GPU), into the one on the screen when CoreAnimation reuses it before the flip to the other has been taken, and
+ * the V3D does its jobs in order, so every job behind the one waiting waited with it, the next frames' drawing too. On
+ * the Pi: 106 jobs held in 19 s, swaps 95 ms (172 at most) behind their GPU work, 4-11 frames a second while scrolling
+ * with the V3D a fifth busy. In QEMU each of these jobs waited for the surface to leave the screen, the longest 210 ms.
+ * The CPU's copy before it did not wait either: at worst a frame is seen one refresh early, in part.
  */
+static bool
+shownWaitOn(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		int v = 0;
+		(void) PE_parse_boot_argn("v3d_shownwait", &v, sizeof(v));
+		on = v != 0;
+	}
+	return on;
+}
+
 static void
 shownWait(V3DJob * job)
 {
@@ -1457,6 +1476,9 @@ shownWait(V3DJob * job)
 			IOLockLock(gLock);
 			gStat.shownWaits++;
 			IOLockUnlock(gLock);
+			if (!shownWaitOn()) {
+				return;
+			}
 		}
 		delay_for_interval(100, NSEC_PER_USEC);
 		hakios_display_poll_settle();
