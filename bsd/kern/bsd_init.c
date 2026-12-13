@@ -282,6 +282,7 @@ extern void bcm2711_irq_test_start(void);
 #endif
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
 extern void tvpi_keys_init(void);
+extern void bcm_genet_init(void);
 extern void tvpi_vnet_init(void);
 #endif
 extern void bsd_bufferinit(void);
@@ -860,6 +861,7 @@ bsd_init(void)
 	ether_family_init();
 #endif /* ETHER */
 #if defined(ARM64_BOARD_CONFIG_BCM2711) && NETHER > 0
+	bcm_genet_init();               /* en0 on the Pi 4's GENET Ethernet (or QEMU's model of it) */
 	tvpi_vnet_init();               /* en0 on QEMU's virtio-net, if there is one */
 #endif
 

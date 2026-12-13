@@ -522,13 +522,20 @@ tvpi_vnet_init(void)
 	ifnet_set_hdrlen(vnet_ifp, ETHER_HDR_LEN);
 	ifnet_set_flags(vnet_ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
 	ifnet_set_baudrate(vnet_ifp, 1000000000ULL);
-	if (ifnet_attach(vnet_ifp, NULL) != 0) {
+	/* the address goes in at attach: set afterwards (ifnet_set_lladdr), frames went out from 00:00:00:00:00:00 */
+	struct sockaddr_dl sdl;
+	bzero(&sdl, sizeof(sdl));
+	sdl.sdl_len = sizeof(sdl);
+	sdl.sdl_family = AF_LINK;
+	sdl.sdl_type = IFT_ETHER;
+	sdl.sdl_alen = ETHER_ADDR_LEN;
+	memcpy(LLADDR(&sdl), vnet_mac, ETHER_ADDR_LEN);
+	if (ifnet_attach(vnet_ifp, &sdl) != 0) {
 		printf("tvpi_vnet: ifnet_attach failed\n");
 		ifnet_release(vnet_ifp);
 		vnet_ifp = NULL;
 		return;
 	}
-	ifnet_set_lladdr(vnet_ifp, vnet_mac, ETHER_ADDR_LEN);
 	bpfattach(vnet_ifp, DLT_EN10MB, sizeof(struct ether_header));
 
 	thread_t thread;
