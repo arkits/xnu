@@ -328,6 +328,10 @@ static struct {
 	uint64_t surfaces, surfacesRefused, surfaceJobs, shownWaits;
 	/* buffers made (CREATE_BO): how many, their bytes, the microseconds it took in all and the longest (since the last line) */
 	uint64_t made, madeBytes, madeUs, madeMostUs;
+	uint64_t madeWireUs, madeMapUs, madeFlushUs, madeMMUUs;  /* (where madeUs went) */
+	uint64_t zeroChecked, notZero;                          /* (boot-arg v3d_zerocheck=1) */
+	uint64_t poolEvicted;
+	uint64_t madeLockUs, mmuFillUs, mmuFlushUs;              /* (of the page table step) */
 	/* buffers taken from the pool instead (and the microseconds that took), and those in it now */
 	uint64_t reused, reusedUs;
 	uint32_t pooled;
@@ -336,9 +340,10 @@ static struct {
 
 /*
  * Buffers nobody refers to, kept with their memory wired, mapped and at their V3D address, for the next one asked for of
- * the same size: Mesa frees what it has not used for a second, and makes it again a moment later, and a buffer made
+ * the same size or up to a quarter smaller (the smallest that fits is taken; Mesa keeps its own size): Mesa frees what it has not used for a second, and makes it again a moment later, and a buffer made
  * costs pages found, wired and zeroed, a kernel mapping, and the V3D's page table written. Only memory of its own, that
- * no program has mapped any more. With gMMULock; at most V3D_POOL_MOST bytes, none of them older than V3D_POOL_AGE.
+ * no program has mapped any more. With gMMULock; at most V3D_POOL_MOST bytes (the oldest go to make room: newest
+ * first in the list), none of them older than V3D_POOL_AGE.
  */
 static V3DBuffer * gPool;
 #define V3D_POOL_MOST           (64ULL << 20)
@@ -622,15 +627,53 @@ mmuMap(uint32_t address, IOMemoryDescriptor * memory, bool writable, bool mapped
 {
 	IOByteCount length = memory->getLength();
 	bool all = true;
-	for (IOByteCount offset = 0; offset < length; offset += V3D_PAGE) {
-		addr64_t physical = mapped ? memory->getPhysicalSegment(offset, NULL, kIOMemoryMapperNone) : 0;
-		bool fits = physical != 0 && (physical >> 12) < (1U << 24);     /* an entry holds 24 bits of page number */
-		gPT[(address + offset) >> 12] = !mapped || !fits ? 0 : PTE_VALID | (writable ? PTE_WRITEABLE : 0) | (uint32_t) (physical >> 12);
-		all = all && (fits || !mapped);
+	const uint64_t mmuBegan = microseconds();
+	/* a physically contiguous run at a time (getPhysicalSegment() searches from the start: once per run, not per page) */
+	for (IOByteCount offset = 0; offset < length;) {
+		IOByteCount run = V3D_PAGE;
+		addr64_t physical = mapped ? memory->getPhysicalSegment(offset, &run, kIOMemoryMapperNone) : 0;
+		if (!mapped || physical == 0 || run < V3D_PAGE) {
+			run = V3D_PAGE;
+		}
+		run &= ~(IOByteCount) (V3D_PAGE - 1);
+		for (IOByteCount o = 0; o < run && offset + o < length; o += V3D_PAGE) {
+			addr64_t p = physical + o;
+			bool fits = physical != 0 && (p >> 12) < (1U << 24);    /* an entry holds 24 bits of page number */
+			gPT[(address + offset + o) >> 12] = !mapped || !fits ? 0 : PTE_VALID | (writable ? PTE_WRITEABLE : 0) | (uint32_t) (p >> 12);
+			all = all && (fits || !mapped);
+		}
+		offset += run;
+	}
+	static int ptCheck = -1;
+	if (ptCheck < 0) {
+		ptCheck = 0;
+		(void) PE_parse_boot_argn("v3d_ptcheck", &ptCheck, sizeof(ptCheck));
+	}
+	if (ptCheck && mapped) {
+		/* (boot-arg v3d_ptcheck=1: every entry against the page's own lookup, as this was done before) */
+		static uint64_t checked, wrong;
+		for (IOByteCount offset = 0; offset < length; offset += V3D_PAGE) {
+			addr64_t physical = memory->getPhysicalSegment(offset, NULL, kIOMemoryMapperNone);
+			uint32_t want = physical == 0 || (physical >> 12) >= (1U << 24) ? 0 :
+			    PTE_VALID | (writable ? PTE_WRITEABLE : 0) | (uint32_t) (physical >> 12);
+			checked++;
+			if (gPT[(address + offset) >> 12] != want && wrong++ < 4) {
+				hakios_tl("v3d: page table check: entry %x is %x, not %x\n", (uint32_t) ((address + offset) >> 12),
+				    gPT[(address + offset) >> 12], want);
+			}
+		}
+		static uint64_t toldAt;
+		if (checked - toldAt >= 4096) {
+			toldAt = checked;
+			hakios_tl("v3d: page table check: %llu entries checked, %llu wrong\n", checked, wrong);
+		}
 	}
 	FlushPoC_DcacheRegion((vm_offset_t) &gPT[address >> 12], (length >> 12) * sizeof(uint32_t));
 	__asm__ volatile ("dsb sy" ::: "memory");
+	const uint64_t filled = microseconds();
 	(void) mmuFlush();
+	gStat.mmuFillUs += filled - mmuBegan;
+	gStat.mmuFlushUs += microseconds() - filled;
 	return all;
 }
 
@@ -668,8 +711,8 @@ addressGive(uint32_t address, uint32_t size)
 /*
  * A buffer with one reference. The memory is no task's (pageable, wired here by prepare(), mapped into the program
  * that asks for it), and not cached: write-combined, as Linux's v3d has its buffers. Its pages came with zeroes
- * written through the CPU's cache; they are pushed out of it through a passing kernel mapping, before the V3D writes
- * to the memory under them.
+ * (the VM's zero fill, written through the CPU's cache): they are pushed out of the cache through a passing kernel
+ * mapping, before the V3D writes to the memory under them. They are not zeroed a second time.
  */
 static V3DBuffer *
 bufferMake(uint32_t size, bool writable)
@@ -682,16 +725,24 @@ bufferMake(uint32_t size, bool writable)
 	V3DBuffer * b = NULL;
 
 	IOLockLock(gMMULock);
+	V3DBuffer ** best = NULL;
 	for (V3DBuffer ** at = &gPool; *at != NULL; at = &(*at)->next) {
-		if ((*at)->size == size && (*at)->writable == writable) {
-			b = *at;
-			*at = b->next;
-			gStat.pooled--;
-			gStat.pooledBytes -= size;
-			gStat.buffers++;
-			gStat.bufferBytes += size;
-			break;
+		uint32_t has = (*at)->size;
+		if (has >= size && has - size <= size / 4 && (*at)->writable == writable && (best == NULL || has < (*best)->size)) {
+			best = at;
+			if (has == size) {
+				break;
+			}
 		}
+	}
+	if (best != NULL) {
+		b = *best;
+		*best = b->next;
+		size = b->size;
+		gStat.pooled--;
+		gStat.pooledBytes -= size;
+		gStat.buffers++;
+		gStat.bufferBytes += size;
 	}
 	IOLockUnlock(gMMULock);
 	if (b != NULL) {
@@ -719,15 +770,36 @@ bufferMake(uint32_t size, bool writable)
 	if (b->memory != NULL && b->memory->prepare() != kIOReturnSuccess) {
 		OSSafeReleaseNULL(b->memory);
 	}
+	const uint64_t wired = microseconds();
 	IOMemoryMap * passing = b->memory != NULL ? b->memory->map(kIOMapAnywhere) : NULL;
+	const uint64_t mapped = microseconds();
+	uint64_t flushed = mapped;
 	if (passing != NULL) {
-		bzero((void *) passing->getVirtualAddress(), size);
 		FlushPoC_DcacheRegion((vm_offset_t) passing->getVirtualAddress(), size);
+		flushed = microseconds();
+		static int zeroCheck = -1;
+		if (zeroCheck < 0) {
+			zeroCheck = 0;
+			(void) PE_parse_boot_argn("v3d_zerocheck", &zeroCheck, sizeof(zeroCheck));
+		}
+		if (zeroCheck) {
+			/* (that the VM's pages came zeroed, as the above relies on) */
+			const uint64_t * w = (const uint64_t *) passing->getVirtualAddress();
+			uint64_t any = 0;
+			for (uint32_t i = 0; i < size / 8; i++) {
+				any |= w[i];
+			}
+			gStat.zeroChecked++;
+			if (any != 0 && gStat.notZero++ < 4) {
+				hakios_tl("v3d: a new buffer of %u bytes was not all zeroes\n", size);
+			}
+		}
 		b->kernelMap = passing;
 		b->writable = writable;
 		b->size = size;
 		b->references = 1;
 		IOLockLock(gMMULock);
+		gStat.madeLockUs += microseconds() - flushed;
 		b->at = addressTake(size);
 		if (b->at != 0 && !mmuMap(b->at, b->memory, writable, true)) {
 			(void) mmuMap(b->at, b->memory, false, false);
@@ -743,6 +815,10 @@ bufferMake(uint32_t size, bool writable)
 			gStat.madeBytes += size;
 			gStat.madeUs += took;
 			gStat.madeMostUs = took > gStat.madeMostUs ? took : gStat.madeMostUs;
+			gStat.madeWireUs += wired - madeBegan;
+			gStat.madeMapUs += mapped - wired;
+			gStat.madeFlushUs += flushed - mapped;
+			gStat.madeMMUUs += microseconds() - flushed;
 		}
 		IOLockUnlock(gMMULock);
 	}
@@ -848,14 +924,31 @@ bufferOfSurface(uint32_t sid, struct tvpi_v3d_surface * answer)
 static void
 buffersFree(V3DBuffer * list)
 {
+	V3DBuffer * evicted = NULL;
+
 	while (list != NULL) {
 		V3DBuffer * b = list;
 		list = b->next;
 		IOLockLock(gMMULock);
 		gStat.buffers--;
 		gStat.bufferBytes -= b->size;
-		if (b->kernelMap != NULL && !gDead && b->memory->getRetainCount() == 2 &&
-		    gStat.pooledBytes + b->size <= V3D_POOL_MOST) {
+		if (b->kernelMap != NULL && !gDead && b->memory->getRetainCount() == 2 && b->size <= V3D_POOL_MOST / 4) {
+			/* room: the oldest (at the end of the list) go back to the system's memory */
+			while (gStat.pooledBytes + b->size > V3D_POOL_MOST && gPool != NULL) {
+				V3DBuffer ** last = &gPool;
+				while ((*last)->next != NULL) {
+					last = &(*last)->next;
+				}
+				V3DBuffer * old = *last;
+				*last = NULL;
+				gStat.pooled--;
+				gStat.pooledBytes -= old->size;
+				gStat.poolEvicted++;
+				(void) mmuMap(old->at, old->memory, false, false);
+				addressGive(old->at, old->size);
+				old->next = evicted;            /* (freed at the end, without the lock) */
+				evicted = old;
+			}
 			b->pooledAt = microseconds();
 			b->next = gPool;
 			gPool = b;
@@ -873,6 +966,14 @@ buffersFree(V3DBuffer * list)
 		if (b->surface != NULL) {
 			MiniIOSurfaceDrop(b->surface);
 		}
+		IODelete(b, V3DBuffer, 1);
+	}
+	while (evicted != NULL) {
+		V3DBuffer * b = evicted;
+		evicted = b->next;
+		OSSafeReleaseNULL(b->kernelMap);
+		b->memory->complete();
+		b->memory->release();
 		IODelete(b, V3DBuffer, 1);
 	}
 }
@@ -1269,11 +1370,18 @@ jobsTell(void)
 			    gStat.surfaces, gStat.surfacesRefused, gStat.surfaceJobs, gStat.shownWaits);
 		}
 		if (gStat.made != 0 || gStat.reused != 0) {
-			hakios_tl("v3d: %llu buffers made since, %llu KB, in %llu us (%llu each, %llu at most); %llu taken from the pool "
-			    "instead, in %llu us; %u in it now, %llu KB\n", gStat.made, gStat.madeBytes >> 10, gStat.madeUs,
-			    gStat.made != 0 ? gStat.madeUs / gStat.made : 0, gStat.madeMostUs, gStat.reused, gStat.reusedUs,
-			    gStat.pooled, gStat.pooledBytes >> 10);
+			hakios_tl("v3d: %llu buffers made since, %llu KB, in %llu us (%llu each, %llu at most; pages %llu, kernel mapping "
+			    "%llu, cache flush %llu, V3D page table and lock %llu); %llu taken from the pool instead, in %llu us; %u in it "
+			    "now, %llu KB; %llu pushed out of it for room; lock %llu us, page tables %llu us, V3D TLB flushes %llu us\n", gStat.made, gStat.madeBytes >> 10, gStat.madeUs,
+			    gStat.made != 0 ? gStat.madeUs / gStat.made : 0, gStat.madeMostUs, gStat.madeWireUs, gStat.madeMapUs,
+			    gStat.madeFlushUs, gStat.madeMMUUs, gStat.reused, gStat.reusedUs, gStat.pooled, gStat.pooledBytes >> 10,
+			    gStat.poolEvicted, gStat.madeLockUs, gStat.mmuFillUs, gStat.mmuFlushUs);
+			gStat.madeLockUs = gStat.mmuFillUs = gStat.mmuFlushUs = 0;
 			gStat.made = gStat.madeBytes = gStat.madeUs = gStat.madeMostUs = gStat.reused = gStat.reusedUs = 0;
+			gStat.madeWireUs = gStat.madeMapUs = gStat.madeFlushUs = gStat.madeMMUUs = 0;
+			if (gStat.zeroChecked != 0) {
+				hakios_tl("v3d: zero check: %llu new buffers looked at, %llu not all zeroes\n", gStat.zeroChecked, gStat.notZero);
+			}
 		}
 	}
 	lists = gStat.lists;

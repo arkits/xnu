@@ -70,42 +70,60 @@ ce_xtime(uint8_t x)
 	return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0));
 }
 
-/* AES state byte r + 4c is row r, column c (FIPS-197 order, as the Arm ARM uses it). */
+/*
+ * AES state byte r + 4c is row r, column c (FIPS-197 order, as the Arm ARM uses it); a column is a little-endian
+ * 32-bit word, row 0 in its low byte. ShiftRows takes output byte i from byte ce_shift_rows[i] (InvShiftRows from
+ * ce_inv_shift_rows[i]).
+ */
+static const uint8_t ce_shift_rows[16] = { 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11 };
+static const uint8_t ce_inv_shift_rows[16] = { 0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3 };
+
 static void
 ce_aes_round(ce_vec_t *d, const ce_vec_t *n, bool decrypt)
 {
 	ce_vec_t s, o;
-	for (unsigned i = 0; i < 16; i++) {
-		s.b[i] = d->b[i] ^ n->b[i];
-	}
-	for (unsigned r = 0; r < 4; r++) {
-		for (unsigned c = 0; c < 4; c++) {
-			if (decrypt) {
-				o.b[r + 4 * ((c + r) & 3)] = ce_inv_sbox(s.b[r + 4 * c]);
-			} else {
-				o.b[r + 4 * c] = ce_sbox[s.b[r + 4 * ((c + r) & 3)]];
-			}
+	s.d[0] = d->d[0] ^ n->d[0];
+	s.d[1] = d->d[1] ^ n->d[1];
+	if (decrypt) {
+		for (unsigned i = 0; i < 16; i++) {
+			o.b[i] = ce_inv_sbox(s.b[ce_inv_shift_rows[i]]);
+		}
+	} else {
+		for (unsigned i = 0; i < 16; i++) {
+			o.b[i] = ce_sbox[s.b[ce_shift_rows[i]]];
 		}
 	}
 	*d = o;
 }
 
-/* MixColumns (or InvMixColumns: first multiply by {04}x^2 + {05}, then MixColumns), with xtime only */
+/* xtime on the four bytes of a word at once */
+static inline uint32_t
+ce_xtime4(uint32_t x)
+{
+	return ((x & 0x7f7f7f7fu) << 1) ^ (((x >> 7) & 0x01010101u) * 0x1bu);
+}
+
+static inline uint32_t
+ce_ror32(uint32_t x, unsigned n)
+{
+	return (x >> n) | (x << (32 - n));
+}
+
+/*
+ * MixColumns on a column word: out_r = 2a_r ^ 3a_(r+1) ^ a_(r+2) ^ a_(r+3), and ror by 8 brings a_(r+1) to row r.
+ * InvMixColumns: first a_r ^= 4(a_r ^ a_(r+2)) ({04}x^2 + {05}), then MixColumns.
+ */
 static void
 ce_aes_mix(ce_vec_t *d, const ce_vec_t *n, bool inverse)
 {
 	ce_vec_t o;
-	for (unsigned c = 0; c < 16; c += 4) {
-		uint8_t a0 = n->b[c], a1 = n->b[c + 1], a2 = n->b[c + 2], a3 = n->b[c + 3];
+	for (unsigned c = 0; c < 4; c++) {
+		uint32_t w = n->w[c];
 		if (inverse) {
-			uint8_t u = ce_xtime(ce_xtime((uint8_t)(a0 ^ a2))), v = ce_xtime(ce_xtime((uint8_t)(a1 ^ a3)));
-			a0 ^= u; a1 ^= v; a2 ^= u; a3 ^= v;
+			w ^= ce_xtime4(ce_xtime4(w ^ ce_ror32(w, 16)));
 		}
-		uint8_t t = a0 ^ a1 ^ a2 ^ a3;
-		o.b[c] = a0 ^ t ^ ce_xtime(a0 ^ a1);
-		o.b[c + 1] = a1 ^ t ^ ce_xtime(a1 ^ a2);
-		o.b[c + 2] = a2 ^ t ^ ce_xtime(a2 ^ a3);
-		o.b[c + 3] = a3 ^ t ^ ce_xtime(a3 ^ a0);
+		uint32_t r8 = ce_ror32(w, 8);
+		o.w[c] = ce_xtime4(w ^ r8) ^ r8 ^ ce_ror32(w, 16) ^ ce_ror32(w, 24);
 	}
 	*d = o;
 }
