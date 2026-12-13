@@ -686,6 +686,24 @@ uk_perf_report(void)
 	(void)uk_fw_get(0x00030004, 3, 6, &max);
 	(void)uk_fw_get(0x00030046, 0, 5, &throttled);
 	(void)uk_fw_get(0x00030006, 0, 6, &temp);
+	/*
+	 * The firmware runs the ARM at its maximum only for the first minute or so, then drops to the rate last set:
+	 * 600 MHz, until an OS asks for more (Linux's cpufreq does). Ask for the maximum, as Linux does at full load.
+	 * The firmware still caps it on under-voltage or heat (the throttled bits).
+	 */
+	if (max && (set != max || !uk_perf_at)) {
+		bzero(ux.mail, sizeof(ux.mail));
+		ux.mail[0] = 9 * 4;
+		ux.mail[2] = 0x00038002;                /* SET_CLOCK_RATE */
+		ux.mail[3] = 12;
+		ux.mail[5] = 3;                         /* ARM */
+		ux.mail[6] = max;
+		ux.mail[7] = 0;                         /* skip_setting_turbo: no */
+		bool ok = ux_mbox() && ux.mail[1] == 0x80000000U;
+		printf("pi: ARM clock set to %u MHz: %s (now %u MHz)\n", max / 1000000, ok ? "ok" : "failed",
+		    ok ? ux.mail[6] / 1000000 : 0);
+		(void)uk_fw_get(0x00030002, 3, 6, &set);
+	}
 	if (!uk_perf_at) {
 		uint64_t sctlr, mair;
 		__asm__ volatile ("mrs %0, SCTLR_EL1" : "=r"(sctlr));
