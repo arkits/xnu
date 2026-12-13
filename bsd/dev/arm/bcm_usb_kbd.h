@@ -636,6 +636,50 @@ uk_repeat(char *out, unsigned room)
  */
 extern uint64_t bcm2711_crypto_traps, bcm2711_crypto_instrs;
 static uint64_t uk_perf_at, uk_perf_traps, uk_perf_instrs;
+/* (as osfmk/arm64/bcm2711_crypto_emu.h has it) */
+#define UK_CE_PIDS 1024
+extern struct uk_ce_by_pid {
+	int pid;
+	uint64_t traps;
+	uint64_t pc;
+} bcm2711_crypto_by_pid[UK_CE_PIDS] __asm__("_bcm2711_crypto_by_pid");
+static uint64_t uk_ce_before[UK_CE_PIDS];
+
+/* the three processes that trapped most in the last 10 s, with the address of one of their traps */
+static void
+uk_ce_report(uint64_t total)
+{
+	int top[3] = { -1, -1, -1 };
+	static uint64_t delta[UK_CE_PIDS];	/* (8 KiB: not on the stack; one caller, every 10 s) */
+
+	for (int i = 0; i < UK_CE_PIDS; i++) {
+		uint64_t now = *(volatile uint64_t *)&bcm2711_crypto_by_pid[i].traps;
+		delta[i] = now - uk_ce_before[i];
+		uk_ce_before[i] = now;
+		for (int k = 0; k < 3; k++) {
+			if (delta[i] != 0 && (top[k] < 0 || delta[i] > delta[top[k]])) {
+				for (int m = 2; m > k; m--) {
+					top[m] = top[m - 1];
+				}
+				top[k] = i;
+				break;
+			}
+		}
+	}
+	if (top[0] < 0 || total < 1000) {
+		return;
+	}
+	char line[300];
+	int n = snprintf(line, sizeof(line), "pi: crypto traps by process:");
+	for (int k = 0; k < 3 && top[k] >= 0 && n < (int)sizeof(line); k++) {
+		char name[32] = "?";
+		int pid = bcm2711_crypto_by_pid[top[k]].pid;
+		proc_name(pid, name, sizeof(name));
+		n += snprintf(line + n, sizeof(line) - (size_t)n, " %s[%d] %llu%% (at %#llx less the slide);", name, pid,
+		    delta[top[k]] * 100 / total, bcm2711_crypto_by_pid[top[k]].pc);
+	}
+	printf("%s\n", line);
+}
 
 static bool
 uk_fw_get(uint32_t tag, uint32_t id, unsigned word, uint32_t *val)
@@ -720,6 +764,9 @@ uk_perf_report(void)
 	    "crypto traps %llu/s for %llu instructions/s\n", set / 1000000, measured / 1000000, max / 1000000, uk_cpu_mhz(), temp / 1000,
 	    (temp % 1000) / 100, throttled, uk_perf_at ? (traps - uk_perf_traps) / 10 : 0,
 	    uk_perf_at ? (instrs - uk_perf_instrs) / 10 : 0);
+	if (uk_perf_at) {
+		uk_ce_report(traps - uk_perf_traps);
+	}
 	uk_perf_traps = traps;
 	uk_perf_instrs = instrs;
 	uk_perf_at = now + uk_ms(10000);

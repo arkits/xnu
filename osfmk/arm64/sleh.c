@@ -128,33 +128,74 @@ _Static_assert(sizeof(ce_vec_t) == sizeof(uint128_t), "vector register size");
 uint64_t bcm2711_crypto_traps, bcm2711_crypto_instrs;
 
 /*
- * A Cryptography Extension instruction at EL0: compute it on the saved registers and step past it. Then keep
- * going through the crypto and plain SIMD instructions that follow (an AES round is AESE, AESMC, AESE, ...),
- * up to the end of the page, so one trap covers the run. A trap costs far more than emulating an instruction.
+ * The same, by process (the report names the ones that trapped most, with the address of one trap in each, less
+ * the shared cache's slide): a table of BCM2711_CE_PIDS processes, by pid, kept for the whole boot.
  */
-#define BCM2711_CE_RUN 256
+struct bcm2711_ce_by_pid bcm2711_crypto_by_pid[BCM2711_CE_PIDS];
 
-static bool
-bcm2711_emulate_crypto(arm_context_t *context)
+static void
+bcm2711_crypto_account(uint64_t pc)
 {
-	arm_saved_state_t *state = &context->ss;
-	uint64_t pc = get_saved_state_pc(state);
-	uint32_t code[64];
-	ce_vec_t *v;
+	task_t task = current_task();
+	int pid = task_pid(task);
 
-	if (context->ns.nsh.flavor != ARM_NEON_SAVED_STATE64 || (pc & 3) != 0) {
-		return false;
+	if (pid <= 0) {
+		return;
 	}
-	v = (ce_vec_t *)context->ns.ns_64.v.q;
+	for (unsigned i = 0, at = (unsigned)pid % BCM2711_CE_PIDS; i < BCM2711_CE_PIDS; i++, at = (at + 1) % BCM2711_CE_PIDS) {
+		struct bcm2711_ce_by_pid *e = &bcm2711_crypto_by_pid[at];
+		int was = os_atomic_load(&e->pid, relaxed);
+
+		if (was == 0 && os_atomic_cmpxchg(&e->pid, 0, pid, relaxed)) {
+			was = pid;
+		}
+		if (was == pid) {
+			os_atomic_inc(&e->traps, relaxed);
+			e->pc = pc - task->task_shared_region_slide;
+			return;
+		}
+	}
+}
+
+/*
+ * A Cryptography Extension instruction at EL0. From it, the thread runs in the interpreter of
+ * bcm2711_crypto_emu.h, through the loads, counters and branches around the crypto instructions too, until an
+ * instruction it does not know (usually the function's RET) or BCM2711_CE_RUN instructions; then it goes on on
+ * the CPU from there. A trap costs far more than interpreting an instruction, and one AES block used to be ten
+ * traps. bcm2711_ce_run=1 boot-arg: only the crypto and vector instructions that follow, as before.
+ */
+#define BCM2711_CE_RUN 4096
+#if HAS_APPLE_PAC
+#error "bcm2711_emulate_crypto writes the saved state without signing it"
+#endif
+
+static TUNABLE(uint32_t, bcm2711_ce_steps_only, "bcm2711_ce_run", 0);
+
+static int
+bcm2711_ce_load(uint64_t addr, void *to, size_t n)
+{
+	return copyin((user_addr_t)addr, to, n);
+}
+
+static int
+bcm2711_ce_store(uint64_t addr, const void *from, size_t n)
+{
+	return copyout(from, (user_addr_t)addr, n);
+}
+
+/* the old stepping: crypto and plain vector instructions only, up to the end of the page */
+static unsigned
+bcm2711_ce_steps(uint64_t pc, ce_vec_t *v)
+{
+	uint32_t code[64];
 	unsigned done = 0;
-	while (done < BCM2711_CE_RUN) {
-		/* The next instructions, not past the end of pc's page (the next page may be unmapped). */
+	while (done < 256) {
 		size_t n = MIN(sizeof(code), (size_t)(PAGE_SIZE - (pc & PAGE_MASK)));
 		if (copyin(pc, (char *)code, n) != 0) {
 			break;
 		}
 		unsigned i = 0;
-		for (; i < n / 4 && done < BCM2711_CE_RUN; i++, done++) {
+		for (; i < n / 4 && done < 256; i++, done++) {
 			if (!bcm2711_crypto_emulate(code[i], v) && (done == 0 || !bcm2711_simd_emulate(code[i], v))) {
 				break;
 			}
@@ -164,10 +205,54 @@ bcm2711_emulate_crypto(arm_context_t *context)
 			break;
 		}
 	}
-	if (done == 0) {
+	return done;
+}
+
+static bool
+bcm2711_emulate_crypto(arm_context_t *context)
+{
+	arm_saved_state_t *state = &context->ss;
+	uint64_t pc = get_saved_state_pc(state);
+	uint32_t first;
+	unsigned done;
+
+	if (context->ns.nsh.flavor != ARM_NEON_SAVED_STATE64 || !is_saved_state64(state) || (pc & 3) != 0 ||
+	    copyin(pc, (char *)&first, 4) != 0 || !bcm2711_crypto_decodes(first)) {
 		return false;
 	}
-	add_saved_state_pc(state, 4 * done);
+	ce_vec_t *v = (ce_vec_t *)context->ns.ns_64.v.q;
+	if (bcm2711_ce_steps_only) {
+		done = bcm2711_ce_steps(pc, v);
+		if (done == 0) {
+			return false;
+		}
+		add_saved_state_pc(state, 4 * done);
+	} else {
+		ce_cpu_t c = { .pc = pc, .v = v };
+		for (unsigned r = 0; r < 29; r++) {
+			c.x[r] = get_saved_state_reg(state, r);
+		}
+		c.x[29] = get_saved_state_fp(state);
+		c.x[30] = get_saved_state_lr(state);
+		c.x[31] = get_saved_state_sp(state);
+		uint32_t cpsr = get_saved_state_cpsr(state);
+		c.nzcv = cpsr & 0xf0000000;
+		done = ce_run(&c, BCM2711_CE_RUN, bcm2711_ce_load, bcm2711_ce_store);
+		if (done == 0) {
+			return false;                   /* (the crypto instruction's vector access faulted? cannot happen) */
+		}
+		/* (the BCM2711 has no pointer authentication, so the saved state is not signed: plain stores) */
+		arm_saved_state64_t *ss = saved_state64(state);
+		for (unsigned r = 0; r < 29; r++) {
+			ss->x[r] = c.x[r];
+		}
+		ss->fp = c.x[29];
+		ss->lr = c.x[30];
+		ss->sp = c.x[31];
+		ss->cpsr = (cpsr & ~0xf0000000u) | c.nzcv;
+		ss->pc = c.pc;
+	}
+	bcm2711_crypto_account(pc);
 	os_atomic_inc(&bcm2711_crypto_traps, relaxed);
 	os_atomic_add(&bcm2711_crypto_instrs, done, relaxed);
 	return true;
