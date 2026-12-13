@@ -331,6 +331,9 @@ static struct {
 	uint32_t buffers, violationAt, violationStatus;
 	uint64_t bufferBytes;
 	uint64_t surfaces, surfacesRefused, surfaceJobs, shownWaits;
+	/* tvpi: each list's time, by how long (< 100 us, 250, 500, 1000, 2000, 4000, 8000, more), and how its end was seen:
+	 * while spinning, woken by the interrupt, or woken by time (the V3D idle up to gPollUs before that) */
+	uint64_t binBy[8], renderBy[8], endSpinning, endByInterrupt, endByTime;
 	/* buffers made (CREATE_BO): how many, their bytes, the microseconds it took in all and the longest (since the last line) */
 	uint64_t made, madeBytes, madeUs, madeMostUs;
 	uint64_t madeWireUs, madeMapUs, madeFlushUs, madeMMUUs;  /* (where madeUs went) */
@@ -1093,6 +1096,8 @@ interruptStart(void)
 }
 
 /* Until the V3D's interrupt, or for a moment (gPollUs). What happened is in the status registers either way. */
+static bool gLastWakeByInterrupt;
+
 static void
 interruptWait(void)
 {
@@ -1103,8 +1108,10 @@ interruptWait(void)
 	}
 	if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
 		gStat.byInterrupt++;
+		gLastWakeByInterrupt = true;
 	} else {
 		gStat.byTime++;
+		gLastWakeByInterrupt = false;
 	}
 }
 
@@ -1177,6 +1184,12 @@ cachesClean(void)
  * Until the binner (list 0) or the renderer (1) is done. The binner that wants more memory gets it, in buffers that
  * are kept (`more`) until the renderer has read what the binner wrote there. False: it stopped, and the V3D was reset.
  */
+static unsigned
+timeBucket(uint64_t us)
+{
+	return us < 100 ? 0 : us < 250 ? 1 : us < 500 ? 2 : us < 1000 ? 3 : us < 2000 ? 4 : us < 4000 ? 5 : us < 8000 ? 6 : 7;
+}
+
 static bool
 listWait(unsigned list, V3DBuffer ** more)
 {
@@ -1207,6 +1220,13 @@ listWait(unsigned list, V3DBuffer ** more)
 		}
 		hubErrors();
 		if (status & done) {
+			if (turn <= 10) {
+				gStat.endSpinning++;
+			} else if (gLastWakeByInterrupt) {
+				gStat.endByInterrupt++;
+			} else {
+				gStat.endByTime++;
+			}
 			return true;
 		}
 		uint64_t now = microseconds();
@@ -1250,6 +1270,7 @@ runLists(V3DJob * job)
 		wr(gCore, CLE_CT0QBA, cl.bcl_start);
 		wr(gCore, CLE_CT0QEA, cl.bcl_end);
 		ok = listWait(0, &more);
+		gStat.binBy[timeBucket(microseconds() - began)]++;
 		gStat.binUs += microseconds() - began;
 		began = microseconds();
 	}
@@ -1258,6 +1279,7 @@ runLists(V3DJob * job)
 		wr(gCore, CLE_CT1QBA, cl.rcl_start);
 		wr(gCore, CLE_CT1QEA, cl.rcl_end);
 		ok = listWait(1, NULL);
+		gStat.renderBy[timeBucket(microseconds() - began)]++;
 		gStat.renderUs += microseconds() - began;
 	}
 	if (ok && (cl.flags & DRM_V3D_SUBMIT_CL_FLUSH_CACHE)) {
@@ -1391,7 +1413,15 @@ jobsTell(void)
 		    "binner memory %llu, MMU %llu; woken %llu by interrupt, %llu by time; %u buffers, %llu MB\n",
 		    (microseconds() - told) / USEC_PER_SEC, gStat.lists - lists, (gStat.binUs - binUs) / 1000,
 		    (gStat.renderUs - renderUs) / 1000, gStat.tfus - tfus, (gStat.tfuUs - tfuUs) / 1000, gStat.failed, gStat.resets,
-		    gStat.outOfMemory, gStat.violations, gStat.byInterrupt, gStat.byTime, gStat.buffers, gStat.bufferBytes >> 20);		if (gStat.submits != 0) {
+		    gStat.outOfMemory, gStat.violations, gStat.byInterrupt, gStat.byTime, gStat.buffers, gStat.bufferBytes >> 20);
+		hakios_tl("v3d: lists by time (< 100 us, 250, 500, 1000, 2000, 4000, 8000, more): bin %llu %llu %llu %llu %llu %llu %llu %llu; "
+		    "render %llu %llu %llu %llu %llu %llu %llu %llu; ends seen spinning %llu, woken by the interrupt %llu, by time %llu\n",
+		    gStat.binBy[0], gStat.binBy[1], gStat.binBy[2], gStat.binBy[3], gStat.binBy[4], gStat.binBy[5], gStat.binBy[6],
+		    gStat.binBy[7], gStat.renderBy[0], gStat.renderBy[1], gStat.renderBy[2], gStat.renderBy[3], gStat.renderBy[4],
+		    gStat.renderBy[5], gStat.renderBy[6], gStat.renderBy[7], gStat.endSpinning, gStat.endByInterrupt, gStat.endByTime);
+		bzero(gStat.binBy, sizeof(gStat.binBy));
+		bzero(gStat.renderBy, sizeof(gStat.renderBy));
+		gStat.endSpinning = gStat.endByInterrupt = gStat.endByTime = 0;		if (gStat.submits != 0) {
 			hakios_tl("v3d: %llu jobs handed in, %llu us each in the kernel (%llu at most); %llu came to an idle V3D and began "
 			    "%llu us later (%llu at most)\n", gStat.submits, gStat.submitUs / gStat.submits, gStat.submitMostUs,
 			    gStat.idleStarts, gStat.idleStarts != 0 ? gStat.idleLagUs / gStat.idleStarts : 0, gStat.idleLagMostUs);
