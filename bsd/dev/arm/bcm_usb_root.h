@@ -28,7 +28,7 @@ static struct {
 	uint32_t output[UX_PAGE / 4];
 	struct ux_trb event[UX_TRBS];
 	struct ux_ring cmd, control, rx, tx;
-	uint32_t mail[16];
+	uint32_t mail[32] __attribute__((aligned(16)));
 	uint8_t cbw[64], csw[64], desc[1024];
 	/* bcm_usb_kbd.h: a hub's and a keyboard's device contexts and rings, and the report buffer. */
 	uint32_t kout[2][UX_PAGE / 4] __attribute__((aligned(UX_PAGE)));
@@ -97,12 +97,39 @@ ux_wait(vm_offset_t reg, uint32_t mask, uint32_t want)
 }
 
 /* Reset the Pi 4 PCIe bridge and ask VideoCore to reload VL805 firmware. */
+static vm_offset_t ux_mbox_base;
+
+/* A firmware property call (mailbox channel 8) in ux.mail, words[0] its size in bytes. False: no reply. */
+static bool
+ux_mbox(void)
+{
+	vm_offset_t m = ux_mbox_base;
+	if (!m) {
+		m = ux_mbox_base = ml_io_map(0xfe00b880, 0x40);
+	}
+	uint32_t msg = (uint32_t)ux_pa(ux.mail) | 0xc0000008U;
+	ux_sync(ux.mail, sizeof(ux.mail));
+	if (!m || !ux_wait(m + 0x38, 0x80000000, 0)) {
+		return false;
+	}
+	ux_write(m + 0x20, msg);
+	for (unsigned i = 0; i < 32; i++) {
+		if (!ux_wait(m + 0x18, 0x40000000, 0)) {
+			return false;
+		}
+		if (ux_read(m) == msg) {
+			ux_sync(ux.mail, sizeof(ux.mail));
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool
 ux_pcie(void)
 {
 	vm_offset_t p = ml_io_map(0xfd500000, 0xa000);
-	vm_offset_t m = ml_io_map(0xfe00b880, 0x40);
-	if (!p || !m) {
+	if (!p) {
 		return false;
 	}
 	ux_write(p + 0x9210, ux_read(p + 0x9210) | 3);
@@ -133,28 +160,12 @@ ux_pcie(void)
 	ux_write(p + 0x18, 0x10100);
 	ux_write(p + 0x20, 0xc000c000);
 	ux_write(p + 4, 6);
-	uint32_t msg = (uint32_t)ux_pa(ux.mail) | 0xc0000008U;
+	bzero(ux.mail, sizeof(ux.mail));
 	ux.mail[0] = 28;
 	ux.mail[2] = 0x00030058;
 	ux.mail[3] = ux.mail[4] = 4;
 	ux.mail[5] = 1U << 20;
-	ux_sync(ux.mail, sizeof(ux.mail));
-	if (!ux_wait(m + 0x38, 0x80000000, 0)) {
-		return false;
-	}
-	bool replied = false;
-	ux_write(m + 0x20, msg);
-	for (unsigned i = 0; i < 32; i++) {
-		if (!ux_wait(m + 0x18, 0x40000000, 0)) {
-			return false;
-		}
-		if (ux_read(m) == msg) {
-			replied = true;
-			break;
-		}
-	}
-	ux_sync(ux.mail, sizeof(ux.mail));
-	if (!replied || ux.mail[1] != 0x80000000U) {
+	if (!ux_mbox() || ux.mail[1] != 0x80000000U) {
 		printf("usbroot: VL805 firmware notification failed (%x)\n", ux.mail[1]);
 		return false;
 	}

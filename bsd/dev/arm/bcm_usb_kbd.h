@@ -628,6 +628,80 @@ uk_repeat(char *out, unsigned room)
 	return uk_key(uk_rep_usage, false, out, room);
 }
 
+/*
+ * Every 10 s on the serial console: what the firmware says about the ARM clock (set, measured, maximum),
+ * throttling (bit 0 under-voltage, 1 frequency capped, 2 throttled, 3 soft temperature limit; bits 16-19 the
+ * same since boot) and temperature; the clock this CPU actually runs at, from its cycle counter; and how many
+ * traps per second user crypto code cost and how many instructions they emulated (sleh.c).
+ */
+extern uint64_t bcm2711_crypto_traps, bcm2711_crypto_instrs;
+static uint64_t uk_perf_at, uk_perf_traps, uk_perf_instrs;
+
+static bool
+uk_fw_get(uint32_t tag, uint32_t id, unsigned word, uint32_t *val)
+{
+	bzero(ux.mail, sizeof(ux.mail));
+	ux.mail[0] = 8 * 4;
+	ux.mail[2] = tag;
+	ux.mail[3] = 8;
+	ux.mail[5] = id;
+	if (!ux_mbox() || ux.mail[1] != 0x80000000U || !(ux.mail[4] & 0x80000000U)) {
+		return false;
+	}
+	*val = ux.mail[word];
+	return true;
+}
+
+static unsigned
+uk_cpu_mhz(void)
+{
+	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+	uint64_t pmcr, c0, c1, t0, t1;
+	__asm__ volatile ("mrs %0, PMCR_EL0" : "=r"(pmcr));
+	__asm__ volatile ("msr PMCR_EL0, %0\n msr PMCNTENSET_EL0, %1\n isb" :: "r"(pmcr | 1 | (1ULL << 6)), "r"(1ULL << 31));
+	t0 = mach_absolute_time();
+	__asm__ volatile ("isb\n mrs %0, PMCCNTR_EL0" : "=r"(c0));
+	uint64_t end = t0 + uk_ms(2);
+	while ((t1 = mach_absolute_time()) < end) {
+	}
+	__asm__ volatile ("isb\n mrs %0, PMCCNTR_EL0" : "=r"(c1));
+	ml_set_interrupts_enabled(istate);
+	uint64_t ns;
+	absolutetime_to_nanoseconds(t1 - t0, &ns);
+	return ns ? (unsigned)((c1 - c0) * 1000 / ns) : 0;
+}
+
+static void
+uk_perf_report(void)
+{
+	uint64_t now = mach_absolute_time();
+	if (now < uk_perf_at) {
+		return;
+	}
+	uint64_t traps = *(volatile uint64_t *)&bcm2711_crypto_traps;
+	uint64_t instrs = *(volatile uint64_t *)&bcm2711_crypto_instrs;
+	uint32_t set = 0, measured = 0, max = 0, throttled = ~0U, temp = 0;
+	(void)uk_fw_get(0x00030002, 3, 6, &set);
+	(void)uk_fw_get(0x00030047, 3, 6, &measured);
+	(void)uk_fw_get(0x00030004, 3, 6, &max);
+	(void)uk_fw_get(0x00030046, 0, 5, &throttled);
+	(void)uk_fw_get(0x00030006, 0, 6, &temp);
+	if (!uk_perf_at) {
+		uint64_t sctlr, mair;
+		__asm__ volatile ("mrs %0, SCTLR_EL1" : "=r"(sctlr));
+		__asm__ volatile ("mrs %0, MAIR_EL1" : "=r"(mair));
+		printf("pi: SCTLR_EL1 %llx (D-cache %s, I-cache %s), MAIR_EL1 %llx\n", sctlr,
+		    (sctlr & 4) ? "on" : "OFF", (sctlr & 4096) ? "on" : "OFF", mair);
+	}
+	printf("pi: ARM clock %u MHz (firmware measured %u, max %u), CPU cycles %u MHz, %u.%u C, throttled %x, "
+	    "crypto traps %llu/s for %llu instructions/s\n", set / 1000000, measured / 1000000, max / 1000000, uk_cpu_mhz(), temp / 1000,
+	    (temp % 1000) / 100, throttled, uk_perf_at ? (traps - uk_perf_traps) / 10 : 0,
+	    uk_perf_at ? (instrs - uk_perf_instrs) / 10 : 0);
+	uk_perf_traps = traps;
+	uk_perf_instrs = instrs;
+	uk_perf_at = now + uk_ms(10000);
+}
+
 extern void cons_cinput(char ch);
 
 static void
@@ -644,6 +718,7 @@ uk_thread(__unused void *arg, __unused wait_result_t wr)
 				n = uk_poll(keys, sizeof(keys));
 				n += uk_repeat(keys + n, sizeof(keys) - n);
 			}
+			uk_perf_report();
 			if (now >= next_check) {
 				if (ux_kslot) {
 					uk_check_present();

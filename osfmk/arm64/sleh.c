@@ -124,19 +124,52 @@
 
 _Static_assert(sizeof(ce_vec_t) == sizeof(uint128_t), "vector register size");
 
-/* A Cryptography Extension instruction at EL0: compute it on the saved registers and step past it. */
+/* Traps taken and instructions emulated so far (read by the Pi's performance report, bcm_usb_kbd.h). */
+uint64_t bcm2711_crypto_traps, bcm2711_crypto_instrs;
+
+/*
+ * A Cryptography Extension instruction at EL0: compute it on the saved registers and step past it. Then keep
+ * going through the crypto and plain SIMD instructions that follow (an AES round is AESE, AESMC, AESE, ...),
+ * up to the end of the page, so one trap covers the run. A trap costs far more than emulating an instruction.
+ */
+#define BCM2711_CE_RUN 256
+
 static bool
 bcm2711_emulate_crypto(arm_context_t *context)
 {
 	arm_saved_state_t *state = &context->ss;
-	uint32_t instr;
+	uint64_t pc = get_saved_state_pc(state);
+	uint32_t code[64];
+	ce_vec_t *v;
 
-	if (context->ns.nsh.flavor != ARM_NEON_SAVED_STATE64 ||
-	    copyin(get_saved_state_pc(state), (char *)&instr, sizeof(instr)) != 0 ||
-	    !bcm2711_crypto_emulate(instr, (ce_vec_t *)context->ns.ns_64.v.q)) {
+	if (context->ns.nsh.flavor != ARM_NEON_SAVED_STATE64 || (pc & 3) != 0) {
 		return false;
 	}
-	add_saved_state_pc(state, 4);
+	v = (ce_vec_t *)context->ns.ns_64.v.q;
+	unsigned done = 0;
+	while (done < BCM2711_CE_RUN) {
+		/* The next instructions, not past the end of pc's page (the next page may be unmapped). */
+		size_t n = MIN(sizeof(code), (size_t)(PAGE_SIZE - (pc & PAGE_MASK)));
+		if (copyin(pc, (char *)code, n) != 0) {
+			break;
+		}
+		unsigned i = 0;
+		for (; i < n / 4 && done < BCM2711_CE_RUN; i++, done++) {
+			if (!bcm2711_crypto_emulate(code[i], v) && (done == 0 || !bcm2711_simd_emulate(code[i], v))) {
+				break;
+			}
+			pc += 4;
+		}
+		if (i < n / 4 || done == 0) {
+			break;
+		}
+	}
+	if (done == 0) {
+		return false;
+	}
+	add_saved_state_pc(state, 4 * done);
+	os_atomic_inc(&bcm2711_crypto_traps, relaxed);
+	os_atomic_add(&bcm2711_crypto_instrs, done, relaxed);
 	return true;
 }
 #endif

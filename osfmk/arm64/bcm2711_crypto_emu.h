@@ -284,3 +284,39 @@ bcm2711_crypto_emulate(uint32_t instr, ce_vec_t v[32])
 }
 
 #endif /* BCM2711_CRYPTO_EMU_H */
+
+/*
+ * Plain SIMD instructions that sit between crypto instructions in AES and SHA loops: EOR and ORR (MOV) on
+ * .16B, ADD on .4S and .2D. The trap handler steps through them so that one trap covers a whole run of
+ * crypto code instead of one instruction; they never trap by themselves.
+ */
+static bool
+bcm2711_simd_emulate(uint32_t instr, ce_vec_t v[32])
+{
+	unsigned rd = instr & 31, rn = (instr >> 5) & 31, rm = (instr >> 16) & 31;
+	ce_vec_t r;
+
+	switch (instr & 0xffe0fc00) {
+	case 0x6e201c00:                                         /* EOR Vd.16B, Vn.16B, Vm.16B */
+		r.d[0] = v[rn].d[0] ^ v[rm].d[0];
+		r.d[1] = v[rn].d[1] ^ v[rm].d[1];
+		break;
+	case 0x4ea01c00:                                         /* ORR Vd.16B (MOV when Vn = Vm) */
+		r.d[0] = v[rn].d[0] | v[rm].d[0];
+		r.d[1] = v[rn].d[1] | v[rm].d[1];
+		break;
+	case 0x4ea08400:                                         /* ADD Vd.4S */
+		for (unsigned i = 0; i < 4; i++) {
+			r.w[i] = v[rn].w[i] + v[rm].w[i];
+		}
+		break;
+	case 0x4ee08400:                                         /* ADD Vd.2D */
+		r.d[0] = v[rn].d[0] + v[rm].d[0];
+		r.d[1] = v[rn].d[1] + v[rm].d[1];
+		break;
+	default:
+		return false;
+	}
+	v[rd] = r;
+	return true;
+}
