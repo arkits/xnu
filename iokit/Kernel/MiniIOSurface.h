@@ -247,6 +247,11 @@ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
  * scanout) -- no copy of the frame by the processor. 0 x 0: none such.
  */
 unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height);
+/* ...in memory that ends below LIMIT (the Raspberry Pi 4's HVS reaches the first 1 GB alone) */
+unsigned        MiniIOSurfaceSetScanoutBelow(uint32_t width, uint32_t height, uint64_t limit);
+/* for a display controller about to fetch SURFACE: what the processor drew into it written back from its cache (a surface
+ * the GPU draws is in memory already) */
+void            MiniIOSurfaceSyncForDisplay(MiniIOSurface * surface);
 /* where the display controller fetches SURFACE's first pixel from, or 0 when it cannot (not such a surface) */
 uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

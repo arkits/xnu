@@ -431,6 +431,12 @@ MiniIOSurface::free(void)
 unsigned
 MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 {
+	return MiniIOSurfaceSetScanoutBelow(width, height, 0x100000000ULL);
+}
+
+unsigned
+MiniIOSurfaceSetScanoutBelow(uint32_t width, uint32_t height, uint64_t limit)
+{
 	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare */
 	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
 	unsigned made = 0;
@@ -441,11 +447,12 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 	gScanoutLock = IOLockAlloc();
 	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x00000000fffff000ULL);
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, (limit - 1) & ~(uint64_t) PAGE_MASK);
 		uint64_t phys = memory != NULL ? memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
 
-		if (memory == NULL || phys == 0 || phys + bytes > 0x100000000ULL) {
-			IOLog("MiniIOSurface: scanout: no piece %u of %lu KB below 4 GB (%s %#llx)\n", i, (unsigned long) (bytes >> 10),
+		if (memory == NULL || phys == 0 || phys + bytes > limit) {
+			IOLog("MiniIOSurface: scanout: no piece %u of %lu KB below %llu MB (%s %#llx)\n", i, (unsigned long) (bytes >> 10),
+			    (unsigned long long) (limit >> 20),
 			    memory == NULL ? "none given" : "given at", (unsigned long long) phys);
 			OSSafeReleaseNULL(memory);
 			break;
@@ -454,8 +461,9 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 		gScanoutSlot[i].phys = phys;
 		made++;
 	}
-	IOLog("MiniIOSurface: scanout: %u pieces of %lu KB below 4 GB put aside for the window server's %ux%u frames, the first at %#llx\n",
-	    made, (unsigned long) (bytes >> 10), width, height, (unsigned long long) gScanoutSlot[0].phys);
+	IOLog("MiniIOSurface: scanout: %u pieces of %lu KB below %llu MB put aside for the window server's %ux%u frames, the first at "
+	    "%#llx\n", made, (unsigned long) (bytes >> 10), (unsigned long long) (limit >> 20), width, height,
+	    (unsigned long long) gScanoutSlot[0].phys);
 	gScanoutWidth = made != 0 ? width : 0;
 	gScanoutHeight = made != 0 ? height : 0;
 	return made;
@@ -3049,6 +3057,16 @@ surfaceSyncWithGPU(MiniIOSurface * s)
 		surfaceMemoryWriteBack(s->kpixels, (vm_size_t) s->info.allocSize);
 	}
 	s->cpuSynced = fence;
+}
+
+/* MiniIOSurface.h: the HVS fetches the pixels from memory; a surface no GPU work has named is the processor's drawing (the
+ * software renderer's), which can still be in its cache. */
+void
+MiniIOSurfaceSyncForDisplay(MiniIOSurface * surface)
+{
+	if (surface != NULL && surface->drawn == 0 && surface->kpixels != NULL) {
+		surfaceMemoryWriteBack(surface->kpixels, (vm_size_t) surface->info.allocSize);
+	}
 }
 
 /* MiniIOSurface.h: for a part of the kernel that is about to read the pixels (the display's driver copying a frame). */
