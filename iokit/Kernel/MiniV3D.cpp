@@ -269,7 +269,10 @@ struct V3DBuffer {
 	uint32_t at;                    /* its address for the V3D */
 	uint32_t references;            /* a program's handle, and each job in the queue that names it */
 	uint64_t job;                   /* the latest job that names it */
-	V3DBuffer * next;               /* in a list of buffers on their way out */
+	V3DBuffer * next;               /* in a list of buffers on their way out, or in the pool */
+	IOMemoryMap * kernelMap;        /* the kernel's mapping of memory of its own (NULL: a surface's) */
+	uint64_t pooledAt;              /* microseconds, when it went into the pool */
+	bool writable;                  /* the V3D may write it */
 };
 
 struct V3DJob {
@@ -315,7 +318,23 @@ static struct {
 	uint32_t buffers, violationAt, violationStatus;
 	uint64_t bufferBytes;
 	uint64_t surfaces, surfacesRefused, surfaceJobs, shownWaits;
+	/* buffers made (CREATE_BO): how many, their bytes, the microseconds it took in all and the longest (since the last line) */
+	uint64_t made, madeBytes, madeUs, madeMostUs;
+	/* buffers taken from the pool instead (and the microseconds that took), and those in it now */
+	uint64_t reused, reusedUs;
+	uint32_t pooled;
+	uint64_t pooledBytes;
 } gStat;
+
+/*
+ * Buffers nobody refers to, kept with their memory wired, mapped and at their V3D address, for the next one asked for of
+ * the same size: Mesa frees what it has not used for a second, and makes it again a moment later, and a buffer made
+ * costs pages found, wired and zeroed, a kernel mapping, and the V3D's page table written. Only memory of its own, that
+ * no program has mapped any more. With gMMULock; at most V3D_POOL_MOST bytes, none of them older than V3D_POOL_AGE.
+ */
+static V3DBuffer * gPool;
+#define V3D_POOL_MOST           (64ULL << 20)
+#define V3D_POOL_AGE            (5 * USEC_PER_SEC)
 
 static inline uint32_t
 rd(vm_offset_t base, uint32_t reg)
@@ -643,7 +662,39 @@ bufferMake(uint32_t size, bool writable)
 		return NULL;
 	}
 	size = (size + 0x3fffU) & ~0x3fffU;             /* whole pages of the programs' (16 KiB) */
-	V3DBuffer * b = IONewZero(V3DBuffer, 1);
+	const uint64_t madeBegan = microseconds();
+	V3DBuffer * b = NULL;
+
+	IOLockLock(gMMULock);
+	for (V3DBuffer ** at = &gPool; *at != NULL; at = &(*at)->next) {
+		if ((*at)->size == size && (*at)->writable == writable) {
+			b = *at;
+			*at = b->next;
+			gStat.pooled--;
+			gStat.pooledBytes -= size;
+			gStat.buffers++;
+			gStat.bufferBytes += size;
+			break;
+		}
+	}
+	IOLockUnlock(gMMULock);
+	if (b != NULL) {
+		/* as a new one: zeroes (what the last program left is not the next one's), out of the processor's cache */
+		bzero((void *) b->kernelMap->getVirtualAddress(), size);
+		FlushPoC_DcacheRegion((vm_offset_t) b->kernelMap->getVirtualAddress(), size);
+		b->references = 1;
+		b->job = 0;
+		b->next = NULL;
+		b->pooledAt = 0;
+		const uint64_t took = microseconds() - madeBegan;
+		IOLockLock(gMMULock);
+		gStat.reused++;
+		gStat.reusedUs += took;
+		IOLockUnlock(gMMULock);
+		return b;
+	}
+
+	b = IONewZero(V3DBuffer, 1);
 	if (b == NULL) {
 		return NULL;
 	}
@@ -656,7 +707,8 @@ bufferMake(uint32_t size, bool writable)
 	if (passing != NULL) {
 		bzero((void *) passing->getVirtualAddress(), size);
 		FlushPoC_DcacheRegion((vm_offset_t) passing->getVirtualAddress(), size);
-		passing->release();
+		b->kernelMap = passing;
+		b->writable = writable;
 		b->size = size;
 		b->references = 1;
 		IOLockLock(gMMULock);
@@ -667,8 +719,14 @@ bufferMake(uint32_t size, bool writable)
 			b->at = 0;
 		}
 		if (b->at != 0) {
+			const uint64_t took = microseconds() - madeBegan;
+
 			gStat.buffers++;
 			gStat.bufferBytes += size;
+			gStat.made++;
+			gStat.madeBytes += size;
+			gStat.madeUs += took;
+			gStat.madeMostUs = took > gStat.madeMostUs ? took : gStat.madeMostUs;
 		}
 		IOLockUnlock(gMMULock);
 	}
@@ -679,6 +737,7 @@ bufferMake(uint32_t size, bool writable)
 			    passing == NULL ? "no kernel mapping" : "no V3D addresses, or pages the V3D cannot reach", gStat.buffers,
 			    gStat.bufferBytes >> 20);
 		}
+		OSSafeReleaseNULL(b->kernelMap);
 		if (b->memory != NULL) {
 			b->memory->complete();
 			b->memory->release();
@@ -766,7 +825,10 @@ bufferOfSurface(uint32_t sid, struct tvpi_v3d_surface * answer)
 	return b;
 }
 
-/* Buffers nobody refers to any more (a list by `next`). Without gLock. */
+/*
+ * Buffers nobody refers to any more (a list by `next`): into the pool, or freed. Without gLock. Into the pool only if
+ * no program still has it mapped: then the buffer, and its kernel mapping, are all that hold its memory.
+ */
 static void
 buffersFree(V3DBuffer * list)
 {
@@ -774,16 +836,60 @@ buffersFree(V3DBuffer * list)
 		V3DBuffer * b = list;
 		list = b->next;
 		IOLockLock(gMMULock);
-		(void) mmuMap(b->at, b->memory, false, false);
-		addressGive(b->at, b->size);
 		gStat.buffers--;
 		gStat.bufferBytes -= b->size;
+		if (b->kernelMap != NULL && !gDead && b->memory->getRetainCount() == 2 &&
+		    gStat.pooledBytes + b->size <= V3D_POOL_MOST) {
+			b->pooledAt = microseconds();
+			b->next = gPool;
+			gPool = b;
+			gStat.pooled++;
+			gStat.pooledBytes += b->size;
+			IOLockUnlock(gMMULock);
+			continue;
+		}
+		(void) mmuMap(b->at, b->memory, false, false);
+		addressGive(b->at, b->size);
 		IOLockUnlock(gMMULock);
+		OSSafeReleaseNULL(b->kernelMap);
 		b->memory->complete();
 		b->memory->release();
 		if (b->surface != NULL) {
 			MiniIOSurfaceDrop(b->surface);
 		}
+		IODelete(b, V3DBuffer, 1);
+	}
+}
+
+/* The pool's buffers older than V3D_POOL_AGE (all of them: everything), freed. Without gLock or gMMULock. */
+static void
+poolTrim(bool everything)
+{
+	V3DBuffer * old = NULL;
+	const uint64_t now = microseconds();
+
+	IOLockLock(gMMULock);
+	for (V3DBuffer ** at = &gPool; *at != NULL;) {
+		V3DBuffer * b = *at;
+		if (everything || gDead || now - b->pooledAt > V3D_POOL_AGE) {
+			*at = b->next;
+			gStat.pooled--;
+			gStat.pooledBytes -= b->size;
+			(void) mmuMap(b->at, b->memory, false, false);
+			addressGive(b->at, b->size);
+			b->next = old;
+			old = b;
+		} else {
+			at = &b->next;
+		}
+	}
+	IOLockUnlock(gMMULock);
+	while (old != NULL) {
+		V3DBuffer * b = old;
+		old = b->next;
+		OSSafeReleaseNULL(b->kernelMap);
+		b->memory->complete();
+		b->memory->release();
 		IODelete(b, V3DBuffer, 1);
 	}
 }
@@ -1131,6 +1237,9 @@ jobsTell(void)
 		(void) PE_parse_boot_argn("v3d_quiet", &quiet, sizeof(quiet));
 		told = microseconds();
 	}
+	if (gPool != NULL) {
+		poolTrim(false);
+	}
 	if (quiet || !gReady || microseconds() - told < 10 * USEC_PER_SEC) {
 		return;
 	}
@@ -1142,6 +1251,13 @@ jobsTell(void)
 		    gStat.outOfMemory, gStat.violations, gStat.byInterrupt, gStat.byTime, gStat.buffers, gStat.bufferBytes >> 20);		if (gStat.surfaces != 0 || gStat.surfacesRefused != 0) {
 			hakios_tl("v3d: surfaces: %llu made buffers, %llu refused; %llu times named by a job; %llu jobs waited for the display\n",
 			    gStat.surfaces, gStat.surfacesRefused, gStat.surfaceJobs, gStat.shownWaits);
+		}
+		if (gStat.made != 0 || gStat.reused != 0) {
+			hakios_tl("v3d: %llu buffers made since, %llu KB, in %llu us (%llu each, %llu at most); %llu taken from the pool "
+			    "instead, in %llu us; %u in it now, %llu KB\n", gStat.made, gStat.madeBytes >> 10, gStat.madeUs,
+			    gStat.made != 0 ? gStat.madeUs / gStat.made : 0, gStat.madeMostUs, gStat.reused, gStat.reusedUs,
+			    gStat.pooled, gStat.pooledBytes >> 10);
+			gStat.made = gStat.madeBytes = gStat.madeUs = gStat.madeMostUs = gStat.reused = gStat.reusedUs = 0;
 		}
 	}
 	lists = gStat.lists;
