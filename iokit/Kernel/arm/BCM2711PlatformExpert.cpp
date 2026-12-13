@@ -119,14 +119,18 @@ BCM2711PlatformExpert::processTopLevel(IORegistryEntry *rootEntry)
 		cpus->release();
 	}
 
+	/*
+	 * Creating the arm-io nub moves its DT links from the original entry.
+	 * Publish it before registering children: asynchronous resource matching
+	 * can otherwise follow the old, now parentless entry while resolving ranges.
+	 */
+	createNubs(this, IODTFindMatchingEntries(rootEntry, kIODTExclusive, excludeList()));
+
 	IORegistryEntry *soc = rootEntry->childFromPath("arm-io", gIODTPlane);
 	if (soc != nullptr) {
 		createNubs(this, IODTFindMatchingEntries(soc, kIODTExclusive, nullptr));
 		soc->release();
 	}
-
-	createNubs(this, IODTFindMatchingEntries(rootEntry, kIODTExclusive,
-	    "('chosen', 'cpus', 'defaults')"));
 }
 
 const char *
