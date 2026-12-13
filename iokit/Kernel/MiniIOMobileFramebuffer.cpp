@@ -618,6 +618,9 @@ public:
 	bool            fHvsOK, fHvsTakenSeen;
 	uint32_t        fStatHvsFlips, fStatHvsTaken, fStatHvsTakenMostUs, fStatHvsSame, fStatHvsWaits;
 	uint64_t        fStatHvsTakenUs;
+	/* frames whose GPU job the presenter waited for before they were shown, the microseconds, the longest */
+	uint32_t        fStatGpuWaits, fStatGpuMostUs, fStatGpuLate;
+	uint64_t        fStatGpuUs;
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
 	 * shownReading up, so that no GPU work draws into it while the controller may fetch it); the pipe as the firmware left it,
@@ -1769,7 +1772,22 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
 	if (fFlipFirmware) {
-		/* (what the processor drew into it out of its cache first: the HVS reads the memory) */
+		/*
+		 * The frame's GPU job first: the window server is not made to wait for it (tvpi: EAGL's glFinish at each frame's
+		 * end is not needed), and this thread waits instead, a frame behind it (fb_queue). Then what the processor drew
+		 * into it out of its cache: the HVS reads the memory.
+		 */
+		if (!MiniIOSurfaceDrawn(held, 0)) {
+			const uint64_t began = mach_absolute_time();
+			const bool done = MiniIOSurfaceDrawn(held, 250);
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+			fStatGpuWaits++;
+			fStatGpuUs += ns / 1000;
+			fStatGpuMostUs = MAX(fStatGpuMostUs, (uint32_t) (ns / 1000));
+			fStatGpuLate += !done;
+		}
 		MiniIOSurfaceSyncForDisplay(held);
 		if (!hvsShow(address)) {
 			/* (the list is not ours any more: this frame is lost, the next ones are copied into the pages) */
@@ -2640,6 +2658,12 @@ IOMobileFramebuffer::reportFrameTimes(void)
 		    fStatHvsTakenMostUs, fHvsOK ? fHvs[(0x48 + 0x10 * fHvsChannel) / 4] : 0, fHvsOK ? fHvs[fHvsPlane + 6] : 0);
 		fStatHvsFlips = fStatHvsSame = fStatHvsTaken = fStatHvsTakenMostUs = fStatHvsWaits = 0;
 		fStatHvsTakenUs = 0;
+	}
+	if (fStatGpuWaits != 0) {
+		IOLog("MiniIOMobileFramebuffer: flipping: %u frames' GPU jobs waited for before they were shown, %llu us each, %u us at "
+		    "most; %u not done in 250 ms\n", fStatGpuWaits, fStatGpuUs / fStatGpuWaits, fStatGpuMostUs, fStatGpuLate);
+		fStatGpuWaits = fStatGpuMostUs = fStatGpuLate = 0;
+		fStatGpuUs = 0;
 	}
 	bzero(fFrameTimes, sizeof(fFrameTimes));
 	fFramePauses = fFrameLongest = 0;

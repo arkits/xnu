@@ -42,6 +42,8 @@
 #include <console/video_console.h>
 #include <console/serial_protos.h>
 #include <kern/startup.h>
+#include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/cpu_data.h>
 #include <kern/sched_prim.h>
@@ -520,6 +522,35 @@ console_resume()
  * @param str The string of characters to print.
  * @param size The number of characters in `str` to print.
  */
+/*
+ * rpi-xnu: the ring drained by a thread call of its own, not by whoever wrote into it (boot-arg cons_sync=1: as before).
+ * The UART takes 87 us a character at 115200, and the thread that wrote a line waited for all of it: the window
+ * server's (a summary of its GPU work, 900 characters: 80 ms, five frames), the display's presenter (its frame-rate
+ * lines). A writer waits now only when the ring (16 KB) is full; what is in it goes out before a panic's own lines.
+ */
+static thread_call_t console_drain_call;
+static _Atomic bool console_drain_asked;      /* (kernel printf writes a character at a time: one thread call for all) */
+
+static void
+console_drain(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	os_atomic_store(&console_drain_asked, false, relaxed);
+	while (console_ring.used > 0 && !console_suspended) {
+		console_ring_try_empty(false);
+	}
+}
+
+static void
+console_drain_init(void)
+{
+	uint32_t sync = 0;
+
+	if (!PE_parse_boot_argn("cons_sync", &sync, sizeof(sync)) || sync == 0) {
+		console_drain_call = thread_call_allocate_with_options(console_drain, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
+	}
+}
+STARTUP(THREAD_CALL, STARTUP_RANK_LAST, console_drain_init);
+
 void
 console_write(char *str, int size)
 {
@@ -545,6 +576,9 @@ console_write(char *str, int size)
 		 *    mutex and preemption is disabled in the PPL, any writes must go
 		 *    directly to the hardware device.
 		 */
+		if (kernel_debugger_entry_count > 0 && is_console_initialized() && console_ring.used > 0) {
+			console_ring_try_empty(false);  /* (rpi-xnu: what is still in the ring first, in its order) */
+		}
 		_cnputs(str, size, true);
 		return;
 	} else if (__improbable(!console_io_allowed())) {
@@ -586,7 +620,14 @@ console_write(char *str, int size)
 
 	/* Do good faith flush if preemption is not disabled */
 	if (get_preemption_level() == 0) {
-		console_ring_try_empty(true);
+		if (console_drain_call != NULL) {
+			/* (rpi-xnu: see console_drain()) */
+			if (!os_atomic_xchg(&console_drain_asked, true, relaxed)) {
+				thread_call_enter(console_drain_call);
+			}
+		} else {
+			console_ring_try_empty(true);
+		}
 	}
 }
 

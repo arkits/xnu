@@ -14,6 +14,11 @@
  *            first, if it has a list for it, then the renderer), or a job for the TFU, the texture formatting unit.
  *            A job has a number; it is done when the count of jobs done has reached it
  *   syncobj  the number of the job that named it as its out_sync, to wait for
+ *   done     (not Linux's) the count of jobs done, in a page a program maps read-only as the client memory of type
+ *            TVPI_V3D_DONE_PAGE; and a job's number, in the low 32 bits, in the request that made it (SUBMIT_CL's
+ *            pad, SUBMIT_TFU's v71.pad). A program that remembers which job last named each of its buffers knows,
+ *            without a call, that a buffer is idle: Mesa asks that of a buffer before it maps one, and before it
+ *            takes one from its cache, more than a thousand times a second
  *   surfaces an IOSurface's pixels as a buffer (not Linux's: selector 0xe2, where Linux has a dma-buf): the same pages,
  *            for the V3D to draw a frame into the memory the display shows. Those pages are cached by the CPU; what
  *            it holds of them is written back and forgotten when the buffer is made, and whoever reads the pixels
@@ -308,6 +313,9 @@ static uint32_t gSlotNext = 1;
 static V3DBuffer * gSurfaceBuffers;     /* the buffers that are a surface's pixels, with gLock */
 static V3DJob * gFirst, * gLast;
 static uint64_t gQueued, gDone; /* the number of the last job taken, and of the last one over */
+static IOBufferMemoryDescriptor * gDonePage;    /* gDone, for programs to read (TVPI_V3D_DONE_PAGE) */
+static volatile uint64_t * gDoneShared;
+#define TVPI_V3D_DONE_PAGE      0x40000000U     /* (the type of client memory; buffers' handles are below 65537) */
 static IOService * gInterruptNub;
 static uint32_t gInterruptEvent;
 /* the status registers are read this often, interrupt or not: 250 us, so that a frame of some ten jobs does not wait ten
@@ -587,6 +595,14 @@ mmuOn(void)
 {
 	gPTMemory = memoryInOnePiece(V3D_PT_ENTRIES * sizeof(uint32_t));
 	gScratchMemory = memoryInOnePiece(page_size);
+	if (gDonePage == NULL) {
+		gDonePage = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
+		    page_size, page_size);
+		if (gDonePage != NULL) {
+			bzero(gDonePage->getBytesNoCopy(), page_size);
+			gDoneShared = (volatile uint64_t *) gDonePage->getBytesNoCopy();
+		}
+	}
 	if (gPTMemory == NULL || gScratchMemory == NULL) {
 		hakios_tl("v3d: no memory in one piece for the page table (%p) or the scratch page (%p)\n", gPTMemory, gScratchMemory);
 		return false;
@@ -1295,6 +1311,9 @@ jobs(void *, wait_result_t)
 			gLast = NULL;
 		}
 		gDone = job->number;
+		if (gDoneShared != NULL) {
+			__atomic_store_n(gDoneShared, gDone, __ATOMIC_RELEASE);
+		}
 		gStat.failed += !ok;
 		for (uint32_t i = 0; i < job->bufferCount; i++) {
 			bufferDrop(job->buffers[i], &gone);
@@ -1496,9 +1515,9 @@ class MiniV3DUserClient : public IOUserClient
 	IOReturn surfaceOpen(struct tvpi_v3d_surface * request);
 	IOReturn bufferClose(uint32_t handle);
 	IOReturn syncNew(uint32_t * handle);
-	IOReturn submit(V3DJob * job, const uint32_t * handles, uint32_t count, uint32_t outSync);
-	IOReturn submitLists(const struct drm_v3d_submit_cl * request);
-	IOReturn submitTFU(const struct drm_v3d_submit_tfu * request);
+	IOReturn submit(V3DJob * job, const uint32_t * handles, uint32_t count, uint32_t outSync, uint64_t * number);
+	IOReturn submitLists(struct drm_v3d_submit_cl * request);
+	IOReturn submitTFU(struct drm_v3d_submit_tfu * request, size_t size);
 	IOReturn syncWait(struct drm_syncobj_wait * request);
 
 public:
@@ -1640,7 +1659,7 @@ MiniV3DUserClient::syncNew(uint32_t * handle)
 
 /* The job (the caller's no more) with the buffers of these handles, into the queue. */
 IOReturn
-MiniV3DUserClient::submit(V3DJob * job, const uint32_t * handles, uint32_t count, uint32_t outSync)
+MiniV3DUserClient::submit(V3DJob * job, const uint32_t * handles, uint32_t count, uint32_t outSync, uint64_t * number)
 {
 	IOReturn ret = kIOReturnSuccess;
 
@@ -1684,9 +1703,9 @@ MiniV3DUserClient::submit(V3DJob * job, const uint32_t * handles, uint32_t count
 		ret = kIOReturnNotOpen;
 	}
 	if (ret == kIOReturnSuccess) {
-		uint64_t number = jobQueue(job);
+		*number = jobQueue(job);
 		if (outSync != 0) {
-			*sync(outSync) = number + 1;
+			*sync(outSync) = *number + 1;
 		}
 	}
 	IOLockUnlock(gLock);
@@ -1701,7 +1720,7 @@ MiniV3DUserClient::submit(V3DJob * job, const uint32_t * handles, uint32_t count
  * queue. The lists are not looked at: the V3D reads them, and everything else, through its MMU.
  */
 IOReturn
-MiniV3DUserClient::submitLists(const struct drm_v3d_submit_cl * request)
+MiniV3DUserClient::submitLists(struct drm_v3d_submit_cl * request)
 {
 	enum { kMost = 8192 };
 	uint32_t count = request->bo_handle_count;
@@ -1719,9 +1738,11 @@ MiniV3DUserClient::submitLists(const struct drm_v3d_submit_cl * request)
 	} else if (count != 0 && copyin((user_addr_t) request->bo_handles, handles, count * sizeof(*handles)) != 0) {
 		ret = kIOReturnBadArgument;
 	} else {
+		uint64_t number = 0;
 		job->cl = *request;
-		ret = submit(job, handles, count, request->out_sync);
+		ret = submit(job, handles, count, request->out_sync, &number);
 		job = NULL;
+		request->pad = (uint32_t) number;
 	}
 	if (job != NULL) {
 		jobFree(job);
@@ -1733,7 +1754,7 @@ MiniV3DUserClient::submitLists(const struct drm_v3d_submit_cl * request)
 }
 
 IOReturn
-MiniV3DUserClient::submitTFU(const struct drm_v3d_submit_tfu * request)
+MiniV3DUserClient::submitTFU(struct drm_v3d_submit_tfu * request, size_t size)
 {
 	uint32_t handles[4], count = 0;
 	V3DJob * job;
@@ -1752,7 +1773,12 @@ MiniV3DUserClient::submitTFU(const struct drm_v3d_submit_tfu * request)
 	}
 	job->forTFU = true;
 	job->tfu = *request;
-	return submit(job, handles, count, request->out_sync);
+	uint64_t number = 0;
+	IOReturn ret = submit(job, handles, count, request->out_sync, &number);
+	if (size >= sizeof(*request)) {
+		request->v71.pad = (uint32_t) number;
+	}
+	return ret;
 }
 
 /* Until all of some syncobjs' jobs are over (or the first of them, which is the earliest). */
@@ -1790,6 +1816,15 @@ MiniV3DUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IOMe
 {
 	IOReturn ret = kIOReturnBadArgument;
 
+	if (type == TVPI_V3D_DONE_PAGE) {
+		if (gDonePage == NULL || fClosed) {
+			return kIOReturnUnsupported;
+		}
+		gDonePage->retain();
+		*memory = gDonePage;
+		*options = kIOMapReadOnly;
+		return kIOReturnSuccess;
+	}
 	IOLockLock(gLock);
 	V3DBuffer * b = fClosed ? NULL : buffer(type);
 	if (b != NULL) {
@@ -1877,7 +1912,7 @@ MiniV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		break;
 	case kSubmitTFU:
 		NEEDS_BYTES(offsetof(struct drm_v3d_submit_tfu, extensions));
-		ret = submitTFU(&r.tfu);
+		ret = submitTFU(&r.tfu, size);
 		break;
 	case kGetParam:
 		NEEDS(r.param);
