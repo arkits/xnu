@@ -748,6 +748,64 @@ tvpi_early_fb_note(const char *msg)
 	}
 }
 
+/*
+ * Real-Pi bring-up trace: draw msg on the second-to-last text row of the boot
+ * framebuffer (yellow on red), whatever the console is doing, and push it out to
+ * memory. With boot-arg tvpi_hold=1, a trace with hold set waits ~0.7 s so a phone
+ * camera catches it (for a Pi without a serial cable; about 9 s of boot in all).
+ */
+void tvpi_trace(const char *msg, bool hold);
+void
+tvpi_trace(const char *msg, bool hold)
+{
+	if (tvpi_early_fb == NULL) {
+		return;
+	}
+	uint32_t row = tvpi_fb_rows - 2;
+	uint32_t col = 0;
+	for (; col < tvpi_fb_cols; col++) {
+		uint8_t c = *msg ? (uint8_t)*msg++ : ' ';
+		const unsigned char *glyph = &iso_font[c * 16];
+		volatile uint32_t *cell = tvpi_early_fb + (uint64_t)row * 16 * tvpi_fb_stride + col * 8;
+		for (int y = 0; y < 16; y++) {
+			for (int x = 0; x < 8; x++) {
+				cell[(uint64_t)y * tvpi_fb_stride + x] = ((glyph[y] >> x) & 1) ? 0xFFFFFF00U : 0xFFC00000U;
+			}
+		}
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	static int hold_arg = -1;
+	if (hold_arg < 0) {
+		uint32_t v = 0;
+		hold_arg = PE_parse_boot_argn("tvpi_hold", &v, sizeof(v)) && v;
+	}
+	if (hold && hold_arg) {
+		delay(700000);
+	}
+}
+
+/*
+ * After vcattach the video console stops showing printf (it goes to the serial
+ * console alone): mirror the UART on the framebuffer again, from the top, so
+ * IOKit's start is visible on a real Pi without a serial cable.
+ */
+void tvpi_early_fb_resume(void);
+void
+tvpi_early_fb_resume(void)
+{
+	if (tvpi_early_fb == NULL) {
+		return;
+	}
+	tvpi_fb_row = 0;
+	tvpi_fb_col = 0;
+	tvpi_early_fb_clear_row(0);
+	tvpi_early_fb_on = true;
+	const char *hello = "XNU: console attached; mirroring the serial console again\n";
+	while (*hello) {
+		tvpi_early_fb_putc((uint8_t)*hello++);
+	}
+}
+
 /* The video console has drawn on its own: stop mirroring. */
 void tvpi_early_fb_stop(void);
 void

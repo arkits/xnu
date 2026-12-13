@@ -337,6 +337,13 @@ gc_clear_screen(unsigned int xx, unsigned int yy, int top, unsigned int bottom,
 	gc_ops.clear_screen(xx, yy, top, bottom, which);
 }
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+extern void tvpi_trace(const char *msg, bool hold);
+#define TVPI_TRACE(m) tvpi_trace((m), true)
+#else
+#define TVPI_TRACE(m) do { } while (0)
+#endif
+
 static void
 gc_enable( boolean_t enable )
 {
@@ -354,7 +361,9 @@ gc_enable( boolean_t enable )
 			disableConsoleOutput = TRUE;
 		}
 		gc_enabled           = FALSE;
+		TVPI_TRACE("VC: gc_enable(FALSE): vc_enable(FALSE)");
 		gc_ops.enable(FALSE);
+		TVPI_TRACE("VC: gc_enable(FALSE): font released");
 	}
 
 	VCPUTC_LOCK_LOCK();
@@ -393,6 +402,7 @@ gc_enable( boolean_t enable )
 			buffer_size    = buffer_columns * buffer_rows;
 
 			if (buffer_size) {
+				TVPI_TRACE("VC: gc_enable(TRUE): allocating text buffers");
 				buffer_attributes = kalloc_data(buffer_size, Z_WAITOK);
 				buffer_characters = kalloc_data(buffer_size, Z_WAITOK);
 				buffer_colorcodes = kalloc_data(buffer_size, Z_WAITOK);
@@ -437,10 +447,14 @@ gc_enable( boolean_t enable )
 
 		VCPUTC_LOCK_UNLOCK();
 
+		TVPI_TRACE("VC: gc_enable(TRUE): clearing screen");
 		gc_ops.clear_screen(gc_x, gc_y, 0, vinfo.v_rows, 2);
+		TVPI_TRACE("VC: gc_enable(TRUE): screen cleared; cursor");
 		gc_ops.show_cursor(gc_x, gc_y);
 
+		TVPI_TRACE("VC: gc_enable(TRUE): rendering font");
 		gc_ops.enable(TRUE);
+		TVPI_TRACE("VC: gc_enable(TRUE): font rendered");
 		gc_enabled           = TRUE;
 		disableConsoleOutput = FALSE;
 	}
@@ -2978,9 +2992,11 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
 			vc_progress_white = FALSE;
 		}
 
+		TVPI_TRACE("VC: acquire: vc_progress_set");
 #if !defined(XNU_TARGET_OS_BRIDGE)
 		vc_progress_set( graphics_now, delay );
 #endif /* !defined(XNU_TARGET_OS_BRIDGE) */
+		TVPI_TRACE("VC: acquire: gc_enable");
 		gc_enable( !graphics_now );
 		gc_acquired = TRUE;
 		gc_desire_text = FALSE;
@@ -3097,16 +3113,26 @@ vcattach(void)
 	if (gc_graphics_boot == FALSE) {
 		long index;
 
+		TVPI_TRACE("VC: vcattach: release screen");
 		if (gc_acquired) {
 			initialize_screen(NULL, kPEReleaseScreen);
 		}
 
+		TVPI_TRACE("VC: vcattach: acquire screen");
 		initialize_screen(NULL, kPEAcquireScreen);
 
+		TVPI_TRACE("VC: vcattach: replaying the log");
 		for (index = 0; index < msgbufp->msg_bufx; index++) {
 			if (msgbufp->msg_bufc[index] == '\0') {
 				continue;
 			}
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+			if ((index & 4095) == 0) {
+				char m[64];
+				snprintf(m, sizeof(m), "VC: replay %ld / %d", index, msgbufp->msg_bufx);
+				tvpi_trace(m, false);
+			}
+#endif
 
 			vcputc( msgbufp->msg_bufc[index] );
 
@@ -3114,6 +3140,7 @@ vcattach(void)
 				vcputc( '\r' );
 			}
 		}
+		TVPI_TRACE("VC: vcattach: log replayed");
 	}
 }
 

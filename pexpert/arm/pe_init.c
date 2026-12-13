@@ -220,6 +220,15 @@ PE_initialize_console(PE_Video * info, int op)
 {
 	static int last_console = -1;
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	/* The first userspace frame takes over the existing boot framebuffer.
+	 * Keep serial output, but stop painting its mirror over subsequent frames. */
+	if (op == kPEGraphicsMode && info == NULL) {
+		extern void tvpi_early_fb_stop(void);
+		tvpi_early_fb_stop();
+	}
+#endif
+
 	if (info && (info != &PE_state.video)) {
 		info->v_scale = PE_state.video.v_scale;
 	}
@@ -282,7 +291,16 @@ PE_init_iokit(void)
 	uint32_t        load_kernel_start_value = 0;
 	uint32_t        populate_registry_time_value = 0;
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	extern void tvpi_trace(const char *msg, bool hold);
+	tvpi_trace("PE_init_iokit: PE_init_printf (vcattach)", true);
+#endif
 	PE_init_printf(TRUE);
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	tvpi_trace("PE_init_iokit: vcattach returned", true);
+	extern void tvpi_early_fb_resume(void);
+	tvpi_early_fb_resume();
+#endif
 
 	printf("iBoot version: %s\n", iBoot_version);
 #if defined(TARGET_OS_OSX) && defined(__arm64__)
