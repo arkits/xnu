@@ -1424,6 +1424,45 @@ jobsTell(void)
 	told = microseconds();
 }
 
+static bool
+shownSubmit(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		int v = 0;
+		(void) PE_parse_boot_argn("v3d_shownsubmit", &v, sizeof(v));
+		on = v != 0;
+	}
+	return on;
+}
+
+/*
+ * Without gLock: a surface among the job's buffers that the display's driver is showing or copying to the screen
+ * right now (MiniIOSurface's shownReading) is waited for, 20 ms at most, so that what is on the screen is one frame
+ * and not rows of two. Here and not in submit(): the program that handed the job in goes on meanwhile.
+ */
+static void
+shownWait(V3DJob * job)
+{
+	for (uint32_t waited = 0; waited < 200; waited++) {
+		bool reading = false;
+		for (uint32_t i = 0; i < job->bufferCount && !reading; i++) {
+			V3DBuffer * b = job->buffers[i];
+			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0;
+		}
+		if (!reading) {
+			return;
+		}
+		if (waited == 0) {
+			IOLockLock(gLock);
+			gStat.shownWaits++;
+			IOLockUnlock(gLock);
+		}
+		delay_for_interval(100, NSEC_PER_USEC);
+		hakios_display_poll_settle();
+	}
+}
+
 /* The one thread that gives the V3D its jobs, in the order they came. */
 static void
 jobs(void *, wait_result_t)
@@ -1448,6 +1487,9 @@ jobs(void *, wait_result_t)
 		}
 		IOLockUnlock(gLock);
 
+		if (!shownSubmit()) {
+			shownWait(job);
+		}
 		bool ok = !gDead && (job->forTFU ? runTFU(job) : runLists(job));
 
 		V3DBuffer * gone = NULL;
@@ -1821,10 +1863,10 @@ MiniV3DUserClient::submit(V3DJob * job, const uint32_t * handles, uint32_t count
 	}
 	IOLockLock(gLock);
 	/*
-	 * A surface among them that the display's driver is copying to the screen right now (MiniIOSurface's shownReading):
-	 * waited for, 20 ms at most, so that the copy is of one frame and not of rows of two.
+	 * (boot-arg v3d_shownsubmit=1, as before: here, in the program's thread. Otherwise the job thread waits for that,
+	 * before the job begins (shownWait()), and the program goes on with its next frame.)
 	 */
-	for (uint32_t waited = 0; waited < 200; waited++) {
+	for (uint32_t waited = 0; waited < 200 && shownSubmit(); waited++) {
 		bool reading = false;
 		for (uint32_t i = 0; i < count && !reading; i++) {
 			V3DBuffer * b = buffer(handles[i]);
