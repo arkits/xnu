@@ -233,6 +233,12 @@ void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+/*
+ * Before the pixels are read by the processor here in the kernel: what the GPU drew into them last is waited for (briefly)
+ * and the processor's cache forgets what it held of them, so that the rows read are the GPU's. Nothing if no GPU has
+ * drawn into them since this was last done (or a lock of the surface did it).
+ */
+void            MiniIOSurfaceSyncForCPU(MiniIOSurface * surface);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /*

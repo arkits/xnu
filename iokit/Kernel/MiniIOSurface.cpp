@@ -3051,6 +3051,13 @@ surfaceSyncWithGPU(MiniIOSurface * s)
 	s->cpuSynced = fence;
 }
 
+/* MiniIOSurface.h: for a part of the kernel that is about to read the pixels (the display's driver copying a frame). */
+void
+MiniIOSurfaceSyncForCPU(MiniIOSurface * surface)
+{
+	surfaceSyncWithGPU(surface);
+}
+
 IOReturn
 IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
 {
@@ -3117,12 +3124,4 @@ IOSurfaceRootUserClient::trapRelease(void * p1, void * p2, void * p3, void * p4,
 	return ref ? kIOReturnSuccess : kIOReturnNotFound;
 }
 
-/*
- * Raspberry Pi: no GPU driver (HakiOS' BoardGPU.cpp) is built, so nothing ever
- * fences a surface; every surface is drawn as soon as it is asked about.
- */
-bool
-MiniIOSurfaceDrawn(__unused MiniIOSurface * surface, __unused uint64_t milliseconds)
-{
-	return true;
-}
+/* (MiniIOSurfaceDrawn: MiniV3D.cpp, the Raspberry Pi's GPU) */

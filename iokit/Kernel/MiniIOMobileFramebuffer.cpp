@@ -28,6 +28,7 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/board_config.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 
@@ -598,6 +599,10 @@ public:
 	uint32_t        fPipePhys, fCtlPhys, fIntfPhys, fIntfIndex;
 	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
 	uint32_t        fFlipBit;
+	/* the Raspberry Pi: the buffers are pages of the firmware's framebuffer, one of which it shows (flipStartFirmware) */
+	bool            fFlipFirmware;
+	uint64_t        fStatFirmwareUs;
+	uint32_t        fStatFirmwareFlips, fStatFirmwareMost;
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
 	 * shownReading up, so that no GPU work draws into it while the controller may fetch it); the pipe as the firmware left it,
@@ -658,6 +663,8 @@ public:
 	void scanCalibrate(void);
 	void record(MiniIOSurface * s);
 	void flipStart(void);
+	void flipStartFirmware(void);
+	bool flipShowFirmware(unsigned buffer);
 	unsigned flipBack(void);
 	bool pollFlipSettle(void);
 	void flipSettle(void);
@@ -1065,6 +1072,12 @@ IOMobileFramebuffer::flipStart(void)
 
 	fFront = 0;
 	fPending = FLIP_NONE;
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	if (board == NULL) {
+		flipStartFirmware();
+		return;
+	}
+#endif
 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
 	    vinfo.v_physaddr == 0) {
 		return;
@@ -1180,6 +1193,170 @@ IOMobileFramebuffer::flipStart(void)
 	}
 }
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+extern "C" bool bcm2711_fw_property(uint32_t * words, unsigned count);  /* bsd/dev/arm/bcm_usb_root.h */
+
+/*
+ * The Raspberry Pi 4's display controller (the HVS, "hardware video scaler"), only read and told: its registers and the
+ * display lists the firmware has written for it (Linux's drivers/gpu/drm/vc4/vc4_regs.h; a list's words are those of
+ * vc4_plane.c). The firmware's framebuffer is one plane of one of the lists, with the address its pixels are fetched
+ * from among the words -- which is what would be changed to show a frame from anywhere else without the firmware.
+ */
+static void
+hvsTell(uint64_t framebuffer)
+{
+	enum { kLists = 0x20, kControl0 = 0x40, kStatus0 = 0x48, kListWords = 4096, kListMemory = 0x4000 };
+	volatile uint32_t * hvs = (volatile uint32_t *) mapPhysical(0xfe400000ULL, 0x8000, kIOMapInhibitCache);
+	uint32_t status[3];
+
+	if (hvs == NULL) {
+		IOLog("MiniIOMobileFramebuffer: HVS: its registers are not mapped\n");
+		return;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		status[i] = hvs[(kStatus0 + 0x10 * i) / 4];
+	}
+	IODelay(20000);
+	IOLog("MiniIOMobileFramebuffer: HVS: control %#x status %#x id %#x; lists at %u %u %u; channels' control %#x %#x %#x, status %#x %#x "
+	    "%#x and 20 ms later %#x %#x %#x\n", hvs[0], hvs[1], hvs[2], hvs[kLists / 4], hvs[kLists / 4 + 1], hvs[kLists / 4 + 2],
+	    hvs[kControl0 / 4], hvs[(kControl0 + 0x10) / 4], hvs[(kControl0 + 0x20) / 4], status[0], status[1], status[2],
+	    hvs[kStatus0 / 4], hvs[(kStatus0 + 0x10) / 4], hvs[(kStatus0 + 0x20) / 4]);
+	for (unsigned i = 0; i < 3; i++) {
+		const uint32_t start = hvs[kLists / 4 + i];
+		char line[200];
+		size_t used = 0;
+		unsigned found = 0;
+
+		if ((hvs[(kControl0 + 0x10 * i) / 4] & 0x80000000U) == 0 || start >= kListWords) {
+			continue;       /* (the channel is off) */
+		}
+		for (uint32_t at = start; at < kListWords && at < start + 64; at++) {
+			const uint32_t word = hvs[kListMemory / 4 + at];
+
+			used += (size_t) snprintf(line + used, sizeof(line) - used, " %08x", word);
+			if (framebuffer != 0 && (word & 0x3fffffffU) == (uint32_t) framebuffer) {
+				IOLog("MiniIOMobileFramebuffer: HVS: list %u, word %u (%u of the list) is the framebuffer's address: %#x\n", i, at,
+				    at - start, word);
+				found++;
+			}
+			if ((at - start) % 8 == 7 || (at == start + 63)) {
+				IOLog("MiniIOMobileFramebuffer: HVS: list %u at %4u:%s\n", i, at - (at - start) % 8, line);
+				used = 0;
+				line[0] = 0;
+			}
+			/* (a list ends with a control word that has bit 31 set and nothing else in its plane) */
+			if (word == 0x80000000U) {
+				if (used != 0) {
+					IOLog("MiniIOMobileFramebuffer: HVS: list %u at %4u:%s\n", i, at - (at - start) % 8, line);
+				}
+				break;
+			}
+		}
+		IOLog("MiniIOMobileFramebuffer: HVS: list %u: the framebuffer's address (%#llx) is in it %u time(s)\n", i,
+		    (unsigned long long) framebuffer, found);
+	}
+}
+
+/*
+ * The Raspberry Pi: flipping by the firmware. The loader asked it for a framebuffer of several pages, one under the other
+ * (a "virtual" framebuffer taller than the screen; /chosen/framebuffer-pages), of which the firmware shows one: the one at
+ * the "virtual offset" it is told (property 0x00048009, as Linux's bcm2708_fb pans). A frame is drawn into a page that is
+ * not shown and the firmware told to show that one. The pages beyond the first are mapped here (the console's mapping is
+ * of the first alone). The window server's surfaces are not shown as they are (no scanout): each frame is copied once.
+ */
+void
+IOMobileFramebuffer::flipStartFirmware(void)
+{
+	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	OSData * data = chosen != NULL ? OSDynamicCast(OSData, chosen->getProperty("framebuffer-pages")) : NULL;
+	uint32_t pages = data != NULL && data->getLength() == sizeof(uint32_t) ? *(const uint32_t *) data->getBytesNoCopy() : 1;
+	const size_t frame = (size_t) fPanelHeight * fRowBytes;
+	uint32_t offset[8] = { sizeof(offset), 0, 0x00040009, 8, 0, 0, 0, 0 };
+
+	OSSafeReleaseNULL(chosen);
+	hvsTell(vinfo.v_physaddr);
+	if (!gFlip || pages < 2 || vinfo.v_physaddr == 0) {
+		IOLog("MiniIOMobileFramebuffer: flipping: off (%s): frames are written into the page the screen shows\n", !gFlip ? "fb_flip=0" :
+		    pages < 2 ? "the framebuffer is one page" : "the framebuffer's physical address is not known");
+		return;
+	}
+	if (!bcm2711_fw_property(offset, 8) || offset[5] != 0 || offset[6] != 0) {
+		IOLog("MiniIOMobileFramebuffer: flipping: off: the firmware does not tell where in its framebuffer the screen is, or not at "
+		    "its start (%#x: %u %u)\n", offset[1], offset[5], offset[6]);
+		return;
+	}
+	pages = pages > FLIP_BUFFERS ? FLIP_BUFFERS : pages;
+	fFlipPhys[0] = vinfo.v_physaddr;
+	fFlipVirt[0] = fBase;
+	for (unsigned i = 1; i < pages; i++) {
+		fFlipPhys[i] = vinfo.v_physaddr + (uint64_t) i * frame;
+		fFlipVirt[i] = (uint8_t *) mapPhysical(fFlipPhys[i], frame, kIOMapWriteCombineCache);
+		if (fFlipVirt[i] == NULL) {
+			IOLog("MiniIOMobileFramebuffer: flipping: page %u of the framebuffer (at %#llx) is not mapped\n", i,
+			    (unsigned long long) fFlipPhys[i]);
+			pages = i;
+			break;
+		}
+		/* (what the screen shows now, in every page: what a frame does not cover stays the same whichever is shown) */
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			const volatile uint64_t * from = (const volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
+			volatile uint64_t * to = (volatile uint64_t *) (fFlipVirt[i] + (size_t) y * fRowBytes);
+
+			for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
+				to[x] = from[x];
+			}
+		}
+	}
+	if (pages < 2) {
+		return;
+	}
+	fFlipFirmware = true;
+	fFlipBytes = frame;
+	fFlipCount = pages;
+	IOLog("MiniIOMobileFramebuffer: flipping: %u pages of %zu KB in the firmware's framebuffer, at %#llx %#llx %#llx; the firmware "
+	    "is told which to show\n", pages, frame >> 10, (unsigned long long) fFlipPhys[0], (unsigned long long) fFlipPhys[1],
+	    (unsigned long long) (pages > 2 ? fFlipPhys[2] : 0));
+}
+
+/* The firmware told to show page BUFFER. False: it did not, and flipping is over -- the frame is put into the first page. */
+bool
+IOMobileFramebuffer::flipShowFirmware(unsigned buffer)
+{
+	uint32_t offset[8] = { sizeof(offset), 0, 0x00048009, 8, 0, 0, buffer * fPanelHeight, 0 };
+	const uint64_t began = mach_absolute_time();
+	uint64_t ns;
+
+	__builtin_arm_dsb(0xf); /* (the frame in memory before it is shown) */
+	const bool shown = bcm2711_fw_property(offset, 8) && offset[5] == 0 && offset[6] == buffer * fPanelHeight;
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	fStatFirmwareUs += ns / 1000;
+	fStatFirmwareFlips++;
+	fStatFirmwareMost = ns / 1000 > fStatFirmwareMost ? (uint32_t) (ns / 1000) : fStatFirmwareMost;
+	if (shown) {
+		return true;
+	}
+	IOLog("MiniIOMobileFramebuffer: flipping: THE FIRMWARE DOES NOT SHOW PAGE %u after %u flips (its answer %#x: %u %u): over, the "
+	    "first page again\n", buffer, fStatFlips, offset[1], offset[5], offset[6]);
+	if (buffer != 0) {
+		uint32_t first[8] = { sizeof(first), 0, 0x00048009, 8, 0, 0, 0, 0 };
+
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			const volatile uint64_t * from = (const volatile uint64_t *) (fFlipVirt[buffer] + (size_t) y * fRowBytes);
+			volatile uint64_t * to = (volatile uint64_t *) (fFlipVirt[0] + (size_t) y * fRowBytes);
+
+			for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
+				to[x] = from[x];
+			}
+		}
+		(void) bcm2711_fw_property(first, 8);
+	}
+	fBase = fFlipVirt[0];
+	fFlipCount = 0;
+	fFlipFirmware = false;
+	return false;
+}
+#endif /* ARM64_BOARD_CONFIG_BCM2711 */
+
 /* a register of the scanout pipe written, watched for a bus that does not answer (board/adreno.c) */
 void
 IOMobileFramebuffer::pipeWrite(uint32_t offset, uint32_t value, const char * name)
@@ -1265,13 +1442,14 @@ IOMobileFramebuffer::pollFlipSettle(void)
 {
 	MiniIOSurface * drop = NULL;
 
-	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || fCtlRegs == NULL) {
+	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || (fCtlRegs == NULL && !fFlipFirmware)) {
 		return false;
 	}
 	IOLockLock(fFlipLock);
 	if (fPending != FLIP_NONE || fPendingSurface != NULL) {
+		/* (the firmware has the page it was told by the time it answers) */
 		hakios_mmio_watch("ctl0 CTL_FLUSH (pollFlipSettle)", fCtlPhys + CTL_FLUSH);
-		const bool taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+		const bool taken = fFlipFirmware || (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
 		hakios_mmio_watch(NULL, 0);
 		if (taken) {
 			if (fFrontSurface != NULL) {
@@ -1305,7 +1483,7 @@ IOMobileFramebuffer::flipSettle(void)
 		pending = fPending != FLIP_NONE || fPendingSurface != NULL;
 	}
 	if (pending) {
-		bool taken = false;
+		bool taken = fFlipFirmware;
 
 		for (uint32_t waited = 0; waited < 250 && !taken; waited++) {          /* (25 ms: three refreshes) */
 			hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
@@ -1396,8 +1574,17 @@ flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhy
 void
 IOMobileFramebuffer::flipShow(unsigned buffer)
 {
-	pipeUnscaled();
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	if (fFlipFirmware) {
+		if (!flipShowFirmware(buffer)) {
+			return;
+		}
+	} else
+#endif
+	{
+		pipeUnscaled();
+		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
+	}
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -2260,6 +2447,12 @@ IOMobileFramebuffer::reportFrameTimes(void)
 		    "%u longer (the longest %u ms); half under %u ms, 95 in 100 under %u ms; %u pauses\n", within[0], within[1],
 		    within[2], within[3], within[4], fFrameLongest, half, most, fFramePauses);
 	}
+	if (fStatFirmwareFlips != 0) {
+		IOLog("MiniIOMobileFramebuffer: flipping: the firmware was told %u times which page to show: %llu us each, %u us at most\n",
+		    fStatFirmwareFlips, fStatFirmwareUs / fStatFirmwareFlips, fStatFirmwareMost);
+		fStatFirmwareUs = 0;
+		fStatFirmwareFlips = fStatFirmwareMost = 0;
+	}
 	bzero(fFrameTimes, sizeof(fFrameTimes));
 	fFramePauses = fFrameLongest = 0;
 }
@@ -2697,6 +2890,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				PE_initialize_console(NULL, kPEReleaseScreen);
 			}
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+			MiniIOSurfaceSyncForCPU(s);     /* (a frame the GPU drew into the surface: not what the cache has of it) */
 			drawLayer(s, src, dst);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
 			/*

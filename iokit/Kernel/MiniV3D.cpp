@@ -14,6 +14,10 @@
  *            first, if it has a list for it, then the renderer), or a job for the TFU, the texture formatting unit.
  *            A job has a number; it is done when the count of jobs done has reached it
  *   syncobj  the number of the job that named it as its out_sync, to wait for
+ *   surfaces an IOSurface's pixels as a buffer (not Linux's: selector 0xe2, where Linux has a dma-buf): the same pages,
+ *            for the V3D to draw a frame into the memory the display shows. Those pages are cached by the CPU; what
+ *            it holds of them is written back and forgotten when the buffer is made, and whoever reads the pixels
+ *            after the V3D drew into them waits for the job and forgets them again (MiniIOSurface's lock, the display)
  *
  * The thread hears of a job's end by the V3D's interrupt (SPI 74), and looks at the status registers every
  * millisecond whether one came or not. A job that makes no progress for half a second is given up, and the V3D reset.
@@ -25,7 +29,7 @@
  *
  * QEMU has no V3D but the model of patches/qemu-pi4-v3d.patch, which knows these steps and ends control lists
  * without drawing. boot-arg v3d=0: leave the V3D alone. v3d_wait=N: start N seconds after IOKit (20). v3d_irq=0: no
- * interrupt. v3d_poll_ms=N: the status registers read every N ms instead of every one. v3d_break=1 or 2: do one step wrong on purpose (the bridges not started; the TFU's destination
+ * interrupt. v3d_poll_us=N (or v3d_poll_ms=N): the status registers read every N us instead of every 250. v3d_break=1 or 2: do one step wrong on purpose (the bridges not started; the TFU's destination
  * read-only), for scripts/test-v3d.sh to see that a failure is reported as one.
  */
 
@@ -36,6 +40,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -45,6 +50,7 @@
 #include <pexpert/arm64/board_config.h>
 #include <sys/param.h>
 #include "MiniDrivers.h"
+#include "MiniIOSurface.h"
 
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
 
@@ -56,6 +62,7 @@ void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 /* bsd/dev/arm/bcm_usb_root.h: a firmware property call, words[0] its size in bytes */
 bool bcm2711_fw_property(uint32_t * words, unsigned count);
 void hakios_tl(const char * format, ...) __printflike(1, 2);
+void hakios_display_poll_settle(void);
 }
 
 /* Where the BCM2711 has them (Linux's bcm2711.dtsi; bus 0x7exxxxxx is CPU 0xfexxxxxx). */
@@ -180,6 +187,8 @@ enum {
 	kSyncobjCreate = 0xbf, kSyncobjDestroy, kSyncobjToFD, kSyncobjFromFD, kSyncobjWait,
 	/* not Linux's (userland/mesa/tvpi-drm): the job a syncobj stands for, read and set */
 	kSyncGet = 0xe0, kSyncSet,
+	/* ...and an IOSurface's pixels as a buffer */
+	kSurfaceOpen,
 };
 struct drm_gem_close {
 	uint32_t handle, pad;
@@ -243,8 +252,19 @@ struct tvpi_v3d_sync {
 	uint64_t job;
 };
 
+struct tvpi_v3d_surface {
+	uint32_t surface;               /* the IOSurface's ID; the rest is the answer */
+	uint32_t handle;
+	uint32_t offset;                /* the buffer's address for the V3D */
+	uint32_t size;                  /* its bytes */
+	uint32_t first;                 /* where the first pixel is in it */
+	uint32_t width, height, stride, format;
+};
+
 struct V3DBuffer {
-	IOBufferMemoryDescriptor * memory;
+	IOMemoryDescriptor * memory;
+	MiniIOSurface * surface;        /* whose pixels it is (held), or NULL: memory of its own */
+	V3DBuffer * nextOfSurfaces;     /* gSurfaceBuffers */
 	uint32_t size;                  /* bytes */
 	uint32_t at;                    /* its address for the V3D */
 	uint32_t references;            /* a program's handle, and each job in the queue that names it */
@@ -282,15 +302,19 @@ static bool gReady;             /* programs may come */
 static bool gDead;              /* the V3D did not come back from a reset: its registers are not touched again */
 static uint32_t gSlots[V3D_SLOTS / 32] = { 1 }; /* (address 0 is nobody's) */
 static uint32_t gSlotNext = 1;
+static V3DBuffer * gSurfaceBuffers;     /* the buffers that are a surface's pixels, with gLock */
 static V3DJob * gFirst, * gLast;
 static uint64_t gQueued, gDone; /* the number of the last job taken, and of the last one over */
 static IOService * gInterruptNub;
 static uint32_t gInterruptEvent;
-static uint32_t gPollMs = 1;    /* the status registers are read this often, interrupt or not (boot-arg v3d_poll_ms) */
+/* the status registers are read this often, interrupt or not: 250 us, so that a frame of some ten jobs does not wait ten
+ * milliseconds for them where no interrupt comes (boot-arg v3d_poll_us; v3d_poll_ms, as before, in milliseconds) */
+static uint32_t gPollUs = 250;
 static struct {
 	uint64_t lists, tfus, binUs, renderUs, tfuUs, failed, resets, outOfMemory, violations, byInterrupt, byTime, interrupts;
 	uint32_t buffers, violationAt, violationStatus;
 	uint64_t bufferBytes;
+	uint64_t surfaces, surfacesRefused, surfaceJobs, shownWaits;
 } gStat;
 
 static inline uint32_t
@@ -559,7 +583,7 @@ mmuOn(void)
 
 /* Memory at a V3D address (a multiple of 4096), or taken out again. With gMMULock. False: a page the V3D cannot have. */
 static bool
-mmuMap(uint32_t address, IOBufferMemoryDescriptor * memory, bool writable, bool mapped)
+mmuMap(uint32_t address, IOMemoryDescriptor * memory, bool writable, bool mapped)
 {
 	IOByteCount length = memory->getLength();
 	bool all = true;
@@ -665,6 +689,83 @@ bufferMake(uint32_t size, bool writable)
 	return b;
 }
 
+/*
+ * A buffer with one reference that is the pixels of IOSurface SID: the pages after the surface's page of shared state,
+ * as they are. Only a surface of memory of its own (not one made around its maker's memory, which may be anything and
+ * may move), in one plane. The surface is held for as long as the buffer is.
+ */
+static V3DBuffer *
+bufferOfSurface(uint32_t sid, struct tvpi_v3d_surface * answer)
+{
+	MiniIOSurface * s = gDead ? NULL : MiniIOSurfaceCopy(sid);
+	const IOByteCount length = s != NULL && s->memory != NULL && s->memory->getLength() > (IOByteCount) PAGE_SIZE ?
+	    s->memory->getLength() - PAGE_SIZE : 0;
+	V3DBuffer * b = NULL;
+
+	if (s != NULL && s->client == NULL && s->info.planeCount == 0 && s->info.allocSize != 0 && s->info.allocSize <= length &&
+	    length <= V3D_BUFFER_MOST) {
+		b = IONewZero(V3DBuffer, 1);
+	}
+	if (b != NULL) {
+		b->memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, length, kIODirectionInOut);
+		if (b->memory != NULL && b->memory->prepare() != kIOReturnSuccess) {
+			OSSafeReleaseNULL(b->memory);
+		}
+	}
+	if (b != NULL && b->memory != NULL) {
+		/* (zeroes, or a frame the processor drew: in memory, and out of its cache, before the V3D writes underneath) */
+		FlushPoC_DcacheRegion((vm_offset_t) s->kpixels, length);
+		b->size = ((uint32_t) length + V3D_PAGE - 1) & ~(V3D_PAGE - 1);
+		b->references = 1;
+		IOLockLock(gMMULock);
+		b->at = addressTake(b->size);
+		if (b->at != 0 && !mmuMap(b->at, b->memory, true, true)) {
+			(void) mmuMap(b->at, b->memory, false, false);
+			addressGive(b->at, b->size);
+			b->at = 0;
+		}
+		if (b->at != 0) {
+			gStat.buffers++;
+			gStat.bufferBytes += b->size;
+			gStat.surfaces++;
+		}
+		IOLockUnlock(gMMULock);
+		if (b->at == 0) {
+			b->memory->complete();
+		}
+	}
+	if (b == NULL || b->memory == NULL || b->at == 0) {
+		static uint32_t told;
+		if (told++ < 8) {
+			hakios_tl("v3d: surface %u is not made a buffer (%s)\n", sid, s == NULL ? "no such surface" : b == NULL ?
+			    "its maker's memory, or planes, or too big" : b->memory == NULL ? "its memory is not held" :
+			    "no V3D addresses, or pages the V3D cannot reach");
+		}
+		gStat.surfacesRefused++;
+		if (b != NULL) {
+			OSSafeReleaseNULL(b->memory);
+			IODelete(b, V3DBuffer, 1);
+		}
+		if (s != NULL) {
+			MiniIOSurfaceDrop(s);
+		}
+		return NULL;
+	}
+	b->surface = s;
+	answer->offset = b->at;
+	answer->size = b->size;
+	answer->first = s->info.offset;
+	answer->width = s->info.width;
+	answer->height = s->info.height;
+	answer->stride = s->info.bytesPerRow;
+	answer->format = s->info.pixelFormat;
+	IOLockLock(gLock);
+	b->nextOfSurfaces = gSurfaceBuffers;
+	gSurfaceBuffers = b;
+	IOLockUnlock(gLock);
+	return b;
+}
+
 /* Buffers nobody refers to any more (a list by `next`). Without gLock. */
 static void
 buffersFree(V3DBuffer * list)
@@ -680,6 +781,9 @@ buffersFree(V3DBuffer * list)
 		IOLockUnlock(gMMULock);
 		b->memory->complete();
 		b->memory->release();
+		if (b->surface != NULL) {
+			MiniIOSurfaceDrop(b->surface);
+		}
 		IODelete(b, V3DBuffer, 1);
 	}
 }
@@ -689,6 +793,12 @@ static void
 bufferDrop(V3DBuffer * b, V3DBuffer ** list)
 {
 	if (--b->references == 0) {
+		for (V3DBuffer ** at = &gSurfaceBuffers; b->surface != NULL && *at != NULL; at = &(*at)->nextOfSurfaces) {
+			if (*at == b) {
+				*at = b->nextOfSurfaces;
+				break;
+			}
+		}
 		b->next = *list;
 		*list = b;
 	}
@@ -708,7 +818,7 @@ interruptStart(void)
 {
 	uint32_t wanted = 1;
 	if (PE_parse_boot_argn("v3d_irq", &wanted, sizeof(wanted)) && wanted == 0) {
-		hakios_tl("v3d: no interrupt (boot-arg v3d_irq=0): the status registers are read every millisecond\n");
+		hakios_tl("v3d: no interrupt (boot-arg v3d_irq=0): the status registers are read every %u us\n", gPollUs);
 		return;
 	}
 	mach_timespec_t patience = { 5, 0 };
@@ -728,18 +838,18 @@ interruptStart(void)
 	OSSafeReleaseNULL(data);
 	OSSafeReleaseNULL(name);
 	if (!ok) {
-		hakios_tl("v3d: no interrupt (controller %p): the status registers are read every millisecond\n", controller);
+		hakios_tl("v3d: no interrupt (controller %p): the status registers are read every %u us\n", controller, gPollUs);
 		OSSafeReleaseNULL(nub);
 		return;
 	}
 	gInterruptNub = nub;
 }
 
-/* Until the V3D's interrupt, or for a millisecond (gPollMs). What happened is in the status registers either way. */
+/* Until the V3D's interrupt, or for a moment (gPollUs). What happened is in the status registers either way. */
 static void
 interruptWait(void)
 {
-	assert_wait_timeout((event_t) &gInterruptEvent, THREAD_UNINT, gPollMs, NSEC_PER_MSEC);
+	assert_wait_timeout((event_t) &gInterruptEvent, THREAD_UNINT, gPollUs, NSEC_PER_USEC);
 	if (gInterruptNub != NULL) {
 		/* (an interrupt that is waiting comes now, and this thread does not block) */
 		(void) gInterruptNub->enableInterrupt(0);
@@ -970,6 +1080,11 @@ jobQueue(V3DJob * job)
 	for (uint32_t i = 0; i < job->bufferCount; i++) {
 		job->buffers[i]->references++;
 		job->buffers[i]->job = job->number;
+		if (job->buffers[i]->surface != NULL) {
+			/* (what a lock of the surface, and the display, wait for: MiniIOSurfaceDrawn) */
+			job->buffers[i]->surface->drawn = (uint32_t) job->number != 0 ? (uint32_t) job->number : 1;
+			gStat.surfaceJobs++;
+		}
 	}
 	IOLockWakeup(gLock, &gFirst, true);
 	return job->number;
@@ -1024,7 +1139,10 @@ jobsTell(void)
 		    "binner memory %llu, MMU %llu; woken %llu by interrupt, %llu by time; %u buffers, %llu MB\n",
 		    (microseconds() - told) / USEC_PER_SEC, gStat.lists - lists, (gStat.binUs - binUs) / 1000,
 		    (gStat.renderUs - renderUs) / 1000, gStat.tfus - tfus, (gStat.tfuUs - tfuUs) / 1000, gStat.failed, gStat.resets,
-		    gStat.outOfMemory, gStat.violations, gStat.byInterrupt, gStat.byTime, gStat.buffers, gStat.bufferBytes >> 20);
+		    gStat.outOfMemory, gStat.violations, gStat.byInterrupt, gStat.byTime, gStat.buffers, gStat.bufferBytes >> 20);		if (gStat.surfaces != 0 || gStat.surfacesRefused != 0) {
+			hakios_tl("v3d: surfaces: %llu made buffers, %llu refused; %llu times named by a job; %llu jobs waited for the display\n",
+			    gStat.surfaces, gStat.surfacesRefused, gStat.surfaceJobs, gStat.shownWaits);
+		}
 	}
 	lists = gStat.lists;
 	tfus = gStat.tfus;
@@ -1257,7 +1375,9 @@ class MiniV3DUserClient : public IOUserClient
 
 	V3DBuffer * buffer(uint32_t handle);
 	uint64_t * sync(uint32_t handle);
+	IOReturn bufferHandle(V3DBuffer * b, uint32_t * handle);
 	IOReturn bufferNew(struct drm_v3d_create_bo * request);
+	IOReturn surfaceOpen(struct tvpi_v3d_surface * request);
 	IOReturn bufferClose(uint32_t handle);
 	IOReturn syncNew(uint32_t * handle);
 	IOReturn submit(V3DJob * job, const uint32_t * handles, uint32_t count, uint32_t outSync);
@@ -1295,16 +1415,13 @@ MiniV3DUserClient::sync(uint32_t handle)
 	return handle != 0 && handle <= fSyncRoom && fSyncs[handle - 1] != 0 ? &fSyncs[handle - 1] : NULL;
 }
 
+/* A handle of this program's for the buffer (its one reference becomes the handle's), or the buffer is let go. */
 IOReturn
-MiniV3DUserClient::bufferNew(struct drm_v3d_create_bo * request)
+MiniV3DUserClient::bufferHandle(V3DBuffer * b, uint32_t * handle)
 {
-	V3DBuffer * b = request->flags == 0 ? bufferMake(request->size, true) : NULL;
 	V3DBuffer * gone = NULL;
 	uint32_t slot;
 
-	if (b == NULL) {
-		return request->flags == 0 && request->size != 0 ? kIOReturnNoMemory : kIOReturnBadArgument;
-	}
 	IOLockLock(gLock);
 	for (slot = fBufferNext; slot < fBufferRoom && fBuffers[slot] != NULL; slot++) {
 	}
@@ -1328,8 +1445,7 @@ MiniV3DUserClient::bufferNew(struct drm_v3d_create_bo * request)
 	if (slot < fBufferRoom && !fClosed) {
 		fBuffers[slot] = b;
 		fBufferNext = slot + 1;
-		request->handle = slot + 1;
-		request->offset = b->at;
+		*handle = slot + 1;
 		b = NULL;
 	} else {
 		bufferDrop(b, &gone);
@@ -1337,6 +1453,26 @@ MiniV3DUserClient::bufferNew(struct drm_v3d_create_bo * request)
 	IOLockUnlock(gLock);
 	buffersFree(gone);
 	return b == NULL ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+IOReturn
+MiniV3DUserClient::bufferNew(struct drm_v3d_create_bo * request)
+{
+	V3DBuffer * b = request->flags == 0 ? bufferMake(request->size, true) : NULL;
+
+	if (b == NULL) {
+		return request->flags == 0 && request->size != 0 ? kIOReturnNoMemory : kIOReturnBadArgument;
+	}
+	request->offset = b->at;
+	return bufferHandle(b, &request->handle);
+}
+
+IOReturn
+MiniV3DUserClient::surfaceOpen(struct tvpi_v3d_surface * request)
+{
+	V3DBuffer * b = bufferOfSurface(request->surface, request);
+
+	return b != NULL ? bufferHandle(b, &request->handle) : kIOReturnUnsupported;
 }
 
 IOReturn
@@ -1400,6 +1536,25 @@ MiniV3DUserClient::submit(V3DJob * job, const uint32_t * handles, uint32_t count
 		return kIOReturnNoMemory;
 	}
 	IOLockLock(gLock);
+	/*
+	 * A surface among them that the display's driver is copying to the screen right now (MiniIOSurface's shownReading):
+	 * waited for, 20 ms at most, so that the copy is of one frame and not of rows of two.
+	 */
+	for (uint32_t waited = 0; waited < 200; waited++) {
+		bool reading = false;
+		for (uint32_t i = 0; i < count && !reading; i++) {
+			V3DBuffer * b = buffer(handles[i]);
+			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0;
+		}
+		if (!reading) {
+			break;
+		}
+		gStat.shownWaits += waited == 0;
+		IOLockUnlock(gLock);
+		delay_for_interval(100, NSEC_PER_USEC);
+		hakios_display_poll_settle();
+		IOLockLock(gLock);
+	}
 	for (uint32_t i = 0; i < count && ret == kIOReturnSuccess; i++) {
 		job->buffers[i] = buffer(handles[i]);
 		if (job->buffers[i] == NULL) {
@@ -1547,6 +1702,7 @@ MiniV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		struct drm_syncobj_destroy syncDestroy;
 		struct drm_syncobj_wait syncWait;
 		struct tvpi_v3d_sync sync;
+		struct tvpi_v3d_surface surface;
 	} r;
 	const size_t size = args->structureInputSize;
 	IOReturn ret = kIOReturnSuccess;
@@ -1649,6 +1805,10 @@ MiniV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		}
 		IOLockUnlock(gLock);
 		break;
+	case kSurfaceOpen:
+		NEEDS(r.surface);
+		ret = surfaceOpen(&r.surface);
+		break;
 	case kSyncobjWait:
 		NEEDS_BYTES(offsetof(struct drm_syncobj_wait, deadline_nsec));
 		ret = syncWait(&r.syncWait);
@@ -1707,8 +1867,13 @@ bringUp(void *, wait_result_t)
 	thread_t thread;
 	(void) PE_parse_boot_argn("v3d_wait", &wait, sizeof(wait));
 	(void) PE_parse_boot_argn("v3d_break", &gBreak, sizeof(gBreak));
-	if (PE_parse_boot_argn("v3d_poll_ms", &gPollMs, sizeof(gPollMs))) {
-		gPollMs = MAX(1U, MIN(gPollMs, 400U));  /* (a job that has not moved in 500 ms is given up) */
+	uint32_t pollMs = 0;
+	(void) PE_parse_boot_argn("v3d_poll_us", &gPollUs, sizeof(gPollUs));
+	if (PE_parse_boot_argn("v3d_poll_ms", &pollMs, sizeof(pollMs))) {
+		gPollUs = pollMs * 1000;
+	}
+	{
+		gPollUs = MAX(50U, MIN(gPollUs, 400000U));      /* (a job that has not moved in 500 ms is given up) */
 	}
 	IOSleep(wait * 1000);
 	hakios_tl("v3d: starting the Pi 4's GPU\n");
@@ -1742,6 +1907,27 @@ bringUp(void *, wait_result_t)
 	thread_terminate(current_thread());
 }
 
+/* MiniIOSurface.h: until the V3D is done with the jobs that name the surface's pixels, for so long at most. */
+bool
+MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+{
+	uint64_t job = 0;
+	bool done = true;
+
+	if (surface->drawn == 0 || gLock == NULL) {
+		return true;
+	}
+	IOLockLock(gLock);
+	for (V3DBuffer * b = gSurfaceBuffers; b != NULL; b = b->nextOfSurfaces) {
+		if (b->surface == surface) {
+			job = MAX(job, b->job);
+		}
+	}
+	done = gDead || jobWait(job, milliseconds * NSEC_PER_MSEC);
+	IOLockUnlock(gLock);
+	return done;
+}
+
 void
 MiniV3DStart(void)
 {
@@ -1764,6 +1950,12 @@ MiniV3DStart(void)
 void
 MiniV3DStart(void)
 {
+}
+
+bool
+MiniIOSurfaceDrawn(__unused MiniIOSurface * surface, __unused uint64_t milliseconds)
+{
+	return true;
 }
 
 #endif /* ARM64_BOARD_CONFIG_BCM2711 */
