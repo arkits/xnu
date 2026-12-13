@@ -15,7 +15,9 @@
 #define __ARM_IC_NOALIAS_ICACHE__ 1
 #define __ARM_DEBUG__ 7
 #define __ARM_ENABLE_SWAP__ 1
-#define __ARM_V8_CRYPTO_EXTENSIONS__ 1
+/* No __ARM_V8_CRYPTO_EXTENSIONS__: BCM2711's Cortex-A72 was built without the Cryptography Extension
+ * (ID_AA64ISAR0_EL1 = 0x10000, CRC32 only). Advertising it in the commpage makes userland run AESE/SHA256H,
+ * which are undefined here: launchd died of SIGILL on a real Pi 4. */
 
 #define ARM_ARCH_TIMER 1
 

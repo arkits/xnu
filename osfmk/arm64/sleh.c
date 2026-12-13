@@ -119,6 +119,28 @@
 	assert(TEST_CONTEXT32_SANITY(context) || TEST_CONTEXT64_SANITY(context))
 
 
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+#include <arm64/bcm2711_crypto_emu.h>
+
+_Static_assert(sizeof(ce_vec_t) == sizeof(uint128_t), "vector register size");
+
+/* A Cryptography Extension instruction at EL0: compute it on the saved registers and step past it. */
+static bool
+bcm2711_emulate_crypto(arm_context_t *context)
+{
+	arm_saved_state_t *state = &context->ss;
+	uint32_t instr;
+
+	if (context->ns.nsh.flavor != ARM_NEON_SAVED_STATE64 ||
+	    copyin(get_saved_state_pc(state), (char *)&instr, sizeof(instr)) != 0 ||
+	    !bcm2711_crypto_emulate(instr, (ce_vec_t *)context->ns.ns_64.v.q)) {
+		return false;
+	}
+	add_saved_state_pc(state, 4);
+	return true;
+}
+#endif
+
 #define COPYIN(src, dst, size)                           \
 	(PSR64_IS_KERNEL(get_saved_state_cpsr(state))) ? \
 	copyin_kern(src, dst, size) :                    \
@@ -1010,6 +1032,11 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
 			break;
 		}
 #endif /* CONFIG_XNUPOST */
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+		if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && bcm2711_emulate_crypto(context)) {
+			break;
+		}
+#endif
 		handle_uncategorized(&context->ss);
 		break;
 
@@ -1190,6 +1217,15 @@ handle_uncategorized(arm_saved_state_t *state)
 	uint32_t                   instr     = 0;
 
 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+
+#if defined(ARM64_BOARD_CONFIG_BCM2711)
+	if (PSR64_IS_USER(get_saved_state_cpsr(state))) {
+		/* Name the instruction a user process died of: QEMU's CPU model and the board can differ. */
+		extern int proc_selfpid(void);
+		printf("undefined instruction: pid %d pc 0x%llx instr 0x%08x\n", proc_selfpid(),
+		    get_saved_state_pc(state), instr);
+	}
+#endif
 
 #if CONFIG_DTRACE
 
