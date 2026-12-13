@@ -2,9 +2,9 @@
  * tvpi_dhcp.h -- a small DHCP client (RFC 2131) inside the kernel, for an Ethernet driver that has no one
  * else to configure it.
  *
- * configd's IPConfiguration only manages interfaces that IOKit's IONetworkInterface names, and this kernel
- * attaches its drivers with the BSD interface KPI, so nobody in user space asks for a lease. The console
- * root has no DHCP client either. So the driver's own thread runs one: it builds DISCOVER and REQUEST
+ * The console root has no DHCP client, and tvOS's (configd's IPConfiguration) only starts once configd
+ * runs, and only for an interface it finds in IOKit (the driver publishes one: MiniIONetworkInterfacePublish).
+ * So the driver's own thread runs one from the moment the link is up: it builds DISCOVER and REQUEST
  * frames itself and sends them with the driver's raw transmit, and it takes the server's replies (UDP to
  * port 68) off the receive path before they reach the stack. With a lease, the address, netmask and
  * broadcast address go on with SIOCAIFADDR and the default route with an RTM_ADD on a routing socket, as
@@ -14,12 +14,21 @@
  * Everything here runs on the driver's polling thread, one call at a time: no locks.
  *
  * The lease is published for user space as sysctl net.tvpi_lease: "<ifname> <address> <mask> <router> <dns>"
- * (libtvpi gives the router and DNS server to configd), and logged on the console.
+ * (libtvpi gives the router and DNS server to configd when configd does not manage the interface), and logged
+ * on the console.
+ *
+ * Handing over to user space: when a DHCP request (UDP from port 68 to 67) leaves through the stack, a client
+ * in user space has taken charge of the interface -- under tvOS, IPConfiguration, for the service configd made
+ * for en0 (configured "Using DHCP", as Settings shows it). From then on the kernel's client sends nothing,
+ * lets replies through to the stack, and does not start again on link up. What it configured stays until
+ * IPConfiguration's own address is on the interface (no gap); if that is a different address, the kernel's is
+ * removed (the default route is left to IPMonitor). Without user space (the console root), nothing changes.
  *
  * Driver interface:
  *   dhcp_attach(ifp, mac, xmit)  at attach time
  *   dhcp_link(up)                when the PHY reports a change
  *   dhcp_input(frame, len)       for every frame received; true when it was a reply for us (consumed)
+ *   dhcp_output(frame, len)      for every frame the stack sends (any thread): notices user space's DHCP
  *   dhcp_tick()                  often (every few milliseconds) from the same thread
  */
 
@@ -63,7 +72,12 @@ static struct {
 	bool apply;                     /* an ACK came: configure from the thread's next tick */
 	bool link;
 	unsigned leases;                /* ACKs taken, for the log and the self-test */
+	bool user;                      /* user space's client has the interface */
+	uint64_t next_check;            /* then: when to look at the interface's addresses next */
 } dh;
+
+/* set by dhcp_output, from whatever thread sends; read by dhcp_tick */
+static volatile bool dh_user_asked;
 
 static char tvpi_lease[96];
 SYSCTL_STRING(_net, OID_AUTO, tvpi_lease, CTLFLAG_RD | CTLFLAG_LOCKED, tvpi_lease, sizeof(tvpi_lease),
@@ -197,6 +211,9 @@ static void
 dhcp_link(bool up)
 {
 	dh.link = up;
+	if (dh.user) {
+		return;
+	}
 	if (up) {
 		dh_start();
 	} else {
@@ -208,7 +225,7 @@ dhcp_link(bool up)
 static bool
 dhcp_input(const uint8_t *f, size_t len)
 {
-	if (len < 14 + 20 + 8 + 240 || f[12] != 0x08 || f[13] != 0x00) {
+	if (dh.user || len < 14 + 20 + 8 + 240 || f[12] != 0x08 || f[13] != 0x00) {
 		return false;
 	}
 	const uint8_t *ip = f + 14;
@@ -398,11 +415,81 @@ dh_configure(void)
 	    rerr ? " (default route failed)" : "");
 }
 
+/* A frame from the stack: a DHCP client's request (UDP 68 -> 67) means user space now runs DHCP here. */
+static void
+dhcp_output(const uint8_t *f, size_t len)
+{
+	if (dh_user_asked || len < 14 + 20 + 8 || f[12] != 0x08 || f[13] != 0x00) {
+		return;
+	}
+	const uint8_t *ip = f + 14;
+	size_t ihl = (ip[0] & 0x0f) * 4u;
+	if ((ip[0] >> 4) != 4 || ip[9] != IPPROTO_UDP || ihl < 20 || len < 14 + ihl + 8) {
+		return;
+	}
+	const uint8_t *udp = ip + ihl;
+	if ((udp[0] << 8 | udp[1]) == DHCP_CLIENT_PORT && (udp[2] << 8 | udp[3]) == DHCP_SERVER_PORT) {
+		dh_user_asked = true;
+	}
+}
+
+/* After the handover: the kernel's address goes once user space has put a different one on the interface. */
+static void
+dh_user_check(void)
+{
+	ifaddr_t *addrs = NULL;
+	bool ours = false, other = false;
+	char a[16];
+
+	if (dh.cfg_ip == 0 || ifnet_get_address_list_family(dh.ifp, &addrs, AF_INET) != 0) {
+		return;
+	}
+	for (ifaddr_t *i = addrs; *i != NULL; i++) {
+		struct sockaddr_in sin;
+		if (ifaddr_address(*i, (struct sockaddr *)&sin, sizeof(sin)) == 0 && sin.sin_family == AF_INET) {
+			if (ntohl(sin.sin_addr.s_addr) == dh.cfg_ip) {
+				ours = true;
+			} else {
+				other = true;
+			}
+		}
+	}
+	ifnet_free_address_list(addrs);
+	if (!ours) {
+		dh.cfg_ip = 0;          /* removed by user space */
+	} else if (other) {
+		printf("genet: DHCP: user space configured another address; the kernel's %s goes\n", dh_ip(dh.cfg_ip, a));
+		(void)dh_ifaddr(SIOCDIFADDR, dh.cfg_ip, 0);
+		dh.cfg_ip = 0;
+	}
+	if (dh.cfg_ip == 0) {
+		dh.cfg_router = 0;      /* the default route is IPMonitor's now */
+	}
+}
+
 static void
 dhcp_tick(void)
 {
 	uint64_t now = mach_absolute_time();
 
+	if (dh.user) {
+		if (dh.cfg_ip != 0 && now >= dh.next_check) {
+			dh_user_check();
+			dh.next_check = now + dh_ms(1000);
+		}
+		return;
+	}
+	if (dh_user_asked) {
+		char a[16];
+		dh.user = true;
+		dh.st = D_OFF;
+		dh.apply = false;
+		dh.next_check = now;
+		printf("genet: DHCP: a client in user space (IPConfiguration) asks for a lease on %s%u; the kernel's "
+		    "stops%s%s\n", ifnet_name(dh.ifp), ifnet_unit(dh.ifp), dh.cfg_ip ? ", leaving " : "",
+		    dh.cfg_ip ? dh_ip(dh.cfg_ip, a) : "");
+		return;
+	}
 	if (dh.apply) {
 		dh_configure();
 	}

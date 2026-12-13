@@ -26,7 +26,11 @@
  * The address: the board's own, from the firmware (mailbox tag GET_BOARD_MAC_ADDRESS, the same OTP value
  * the firmware writes into the device tree's local-mac-address), else what the firmware left in the UMAC,
  * else a random locally administered one. The IPv4 configuration: the in-kernel DHCP client (tvpi_dhcp.h),
- * started on link up.
+ * started on link up, until a DHCP client in user space (tvOS's IPConfiguration) takes over.
+ *
+ * The registry: en0 is also described in IOKit, as an IOEthernetInterface under an IOEthernetController with
+ * the station address (iokit/Kernel/MiniIONetworkStack.cpp), which is how SystemConfiguration, and so configd
+ * and Settings, learn that there is an Ethernet interface.
  *
  * Boot-args:
  *   genet=0              don't look for the device
@@ -83,6 +87,10 @@ extern void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern bool bcm2711_fw_property(uint32_t *words, unsigned count);
 
 #include "tvpi_dhcp.h"
+
+/* iokit/Kernel/MiniIONetworkStack.cpp: en0 in the registry, for SystemConfiguration */
+extern bool MiniIONetworkInterfacePublish(const char *prefix, unsigned unit, const uint8_t mac[6], const char *vendor,
+    const char *model);
 
 /* SYS */
 #define SYS_REV_CTRL            0x0000
@@ -576,6 +584,7 @@ genet_output(ifnet_t ifp, mbuf_t m)
 		return ENOBUFS;
 	}
 	mbuf_copydata(m, 0, len, genet_txbuf[genet_tx_ptr]);
+	dhcp_output(genet_txbuf[genet_tx_ptr], len);
 	genet_tx_queue((unsigned)len);
 	lck_mtx_unlock(&genet_tx_lock);
 
@@ -1167,6 +1176,7 @@ bcm_genet_init(void)
 	bpfattach(genet_ifp, DLT_EN10MB, sizeof(struct ether_header));
 	genet_set_rx_mode();
 	dhcp_attach(genet_ifp, genet_mac, genet_xmit_raw);
+	(void)MiniIONetworkInterfacePublish("en", 0, genet_mac, "Broadcom", "GENET v5");
 
 	thread_t thread;
 	if (kernel_thread_start(genet_thread, NULL, &thread) == KERN_SUCCESS) {
