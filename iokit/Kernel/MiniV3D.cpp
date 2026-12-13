@@ -277,13 +277,19 @@ ident(void)
 	if ((core0 & 0xffffff) != 0x443356) {
 		return false;
 	}
-	/* A flush of the texture cache is always of all of it; no interrupt reaches the CPU yet (the jobs here are polled). */
+	/*
+	 * A flush of the texture cache is always of all of it. The hub's interrupts are unmasked as Linux has them (a
+	 * masked one may not show in the status register); the jobs here are polled, and the interrupt controller does
+	 * not pass the V3D's line (SPI 74) on, which nothing has asked it for.
+	 */
 	wr(gCore, CORE_L2TFLSTA, 0);
 	wr(gCore, CORE_L2TFLEND, ~0U);
 	wr(gCore, CORE_INT_MSK_SET, ~0U);
 	wr(gCore, CORE_INT_CLR, ~0U);
-	wr(gHub, HUB_INT_MSK_SET, ~0U);
 	wr(gHub, HUB_INT_CLR, HUB_INTS);
+	wr(gHub, HUB_INT_MSK_SET, ~HUB_INTS);
+	wr(gHub, HUB_INT_MSK_CLR, HUB_INTS);
+	hakios_tl("v3d: hub interrupts: status %x, masked %x\n", rd(gHub, HUB_INT_STS), rd(gHub, HUB_INT_MSK_STS));
 	return true;
 }
 
@@ -511,6 +517,10 @@ bringUp(void *, wait_result_t)
 		bool small = tfuCopy(64, 64);
 		bool screen = tfuCopy(1920, 1080);
 		ok = small && screen;
+	}
+	if (gHub != 0 && gBreak != 1) {
+		wr(gHub, HUB_INT_MSK_SET, ~0U);
+		wr(gHub, HUB_INT_CLR, HUB_INTS);
 	}
 	hakios_tl("v3d: %s\n", ok ? "PASS: power, ident, MMU and TFU jobs work" : "FAIL (see the lines above)");
 	thread_terminate(current_thread());
