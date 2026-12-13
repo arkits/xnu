@@ -55,6 +55,8 @@
 #include <pexpert/arm64/board_config.h>
 #include <sys/param.h>
 #include "MiniDrivers.h"
+
+extern "C" uint64_t get_task_uniqueid(task_t task);
 #include "MiniIOSurface.h"
 
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
@@ -277,6 +279,7 @@ struct V3DBuffer {
 	V3DBuffer * next;               /* in a list of buffers on their way out, or in the pool */
 	IOMemoryMap * kernelMap;        /* the kernel's mapping of memory of its own (NULL: a surface's) */
 	uint64_t pooledAt;              /* microseconds, when it went into the pool */
+	uint64_t owner;                 /* the task (its unique id) whose it was last: what is in it is that task's */
 	bool writable;                  /* the V3D may write it */
 };
 
@@ -337,7 +340,7 @@ static struct {
 	uint64_t submits, submitUs, submitMostUs;               /* inside submit(), in the program's thread */
 	uint64_t idleStarts, idleLagUs, idleLagMostUs;          /* queued to an idle V3D: until the job thread began it */
 	/* buffers taken from the pool instead (and the microseconds that took), and those in it now */
-	uint64_t reused, reusedUs;
+	uint64_t reused, reusedUs, reusedZeroed;               /* (zeroed: it was another task's) */
 	uint32_t pooled;
 	uint64_t pooledBytes;
 } gStat;
@@ -750,9 +753,24 @@ bufferMake(uint32_t size, bool writable)
 	}
 	IOLockUnlock(gMMULock);
 	if (b != NULL) {
-		/* as a new one: zeroes (what the last program left is not the next one's), out of the processor's cache */
-		bzero((void *) b->kernelMap->getVirtualAddress(), size);
-		FlushPoC_DcacheRegion((vm_offset_t) b->kernelMap->getVirtualAddress(), size);
+		/*
+		 * Back to the task that had it: as it was. Mesa's own cache of buffers gives back what it had in it, so Mesa
+		 * never counts on a new buffer being zeroes. To another task: zeroes (what the last one left is not the next
+		 * one's), out of the processor's cache. (The writes are through a write-combined mapping: that is slow, about
+		 * 1 ms for 2 MB on the Pi.)
+		 */
+		static int zeroAlways = -1;
+		if (zeroAlways < 0) {
+			zeroAlways = 0;
+			(void) PE_parse_boot_argn("v3d_zeroreuse", &zeroAlways, sizeof(zeroAlways));        /* (as before) */
+		}
+		const uint64_t me = get_task_uniqueid(current_task());
+		const bool zeroed = b->owner != me || zeroAlways;
+		if (zeroed) {
+			bzero((void *) b->kernelMap->getVirtualAddress(), size);
+			FlushPoC_DcacheRegion((vm_offset_t) b->kernelMap->getVirtualAddress(), size);
+			b->owner = me;
+		}
 		b->references = 1;
 		b->job = 0;
 		b->next = NULL;
@@ -761,6 +779,7 @@ bufferMake(uint32_t size, bool writable)
 		IOLockLock(gMMULock);
 		gStat.reused++;
 		gStat.reusedUs += took;
+		gStat.reusedZeroed += zeroed;
 		IOLockUnlock(gMMULock);
 		return b;
 	}
@@ -799,6 +818,7 @@ bufferMake(uint32_t size, bool writable)
 			}
 		}
 		b->kernelMap = passing;
+		b->owner = get_task_uniqueid(current_task());
 		b->writable = writable;
 		b->size = size;
 		b->references = 1;
@@ -1383,13 +1403,13 @@ jobsTell(void)
 		}
 		if (gStat.made != 0 || gStat.reused != 0) {
 			hakios_tl("v3d: %llu buffers made since, %llu KB, in %llu us (%llu each, %llu at most; pages %llu, kernel mapping "
-			    "%llu, cache flush %llu, V3D page table and lock %llu); %llu taken from the pool instead, in %llu us; %u in it "
+			    "%llu, cache flush %llu, V3D page table and lock %llu); %llu taken from the pool instead, in %llu us (%llu zeroed: another task's); %u in it "
 			    "now, %llu KB; %llu pushed out of it for room; lock %llu us, page tables %llu us, V3D TLB flushes %llu us\n", gStat.made, gStat.madeBytes >> 10, gStat.madeUs,
 			    gStat.made != 0 ? gStat.madeUs / gStat.made : 0, gStat.madeMostUs, gStat.madeWireUs, gStat.madeMapUs,
-			    gStat.madeFlushUs, gStat.madeMMUUs, gStat.reused, gStat.reusedUs, gStat.pooled, gStat.pooledBytes >> 10,
+			    gStat.madeFlushUs, gStat.madeMMUUs, gStat.reused, gStat.reusedUs, gStat.reusedZeroed, gStat.pooled, gStat.pooledBytes >> 10,
 			    gStat.poolEvicted, gStat.madeLockUs, gStat.mmuFillUs, gStat.mmuFlushUs);
 			gStat.madeLockUs = gStat.mmuFillUs = gStat.mmuFlushUs = 0;
-			gStat.made = gStat.madeBytes = gStat.madeUs = gStat.madeMostUs = gStat.reused = gStat.reusedUs = 0;
+			gStat.made = gStat.madeBytes = gStat.madeUs = gStat.madeMostUs = gStat.reused = gStat.reusedUs = gStat.reusedZeroed = 0;
 			gStat.madeWireUs = gStat.madeMapUs = gStat.madeFlushUs = gStat.madeMMUUs = 0;
 			if (gStat.zeroChecked != 0) {
 				hakios_tl("v3d: zero check: %llu new buffers looked at, %llu not all zeroes\n", gStat.zeroChecked, gStat.notZero);
