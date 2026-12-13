@@ -76,6 +76,7 @@ BCM2711PlatformExpert::start(IOService *provider)
 		MiniFairPlayStart();
 		MiniIOHIDResourceStart();
 		MiniIOReportStart();
+		MiniV3DStart();
 	}
 	return result;
 }

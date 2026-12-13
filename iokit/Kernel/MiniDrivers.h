@@ -8,6 +8,7 @@
  *   MiniAppleKeyStore.cpp          AppleKeyStore: the keybag of a device without a passcode
  *   MiniIONetworkStack.cpp         IONetworkStack: what configd's interface namer waits for
  *   MiniIOReport.cpp               IOReportHub: what libIOReport reads the drivers' reports through
+ *   MiniV3D.cpp                    the Raspberry Pi 4's GPU (V3D 4.2): so far its first steps, reported on the console
  */
 #ifndef _IOKIT_MINIDRIVERS_H
 #define _IOKIT_MINIDRIVERS_H
@@ -21,5 +22,6 @@ void MiniIONetworkStackStart(void);
 void MiniFairPlayStart(void);
 void MiniIOHIDResourceStart(void);
 void MiniIOReportStart(void);
+void MiniV3DStart(void);
 
 #endif /* _IOKIT_MINIDRIVERS_H */

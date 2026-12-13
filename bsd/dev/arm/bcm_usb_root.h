@@ -96,8 +96,10 @@ ux_wait(vm_offset_t reg, uint32_t mask, uint32_t want)
 	return false;
 }
 
-/* Reset the Pi 4 PCIe bridge and ask VideoCore to reload VL805 firmware. */
 static vm_offset_t ux_mbox_base;
+/* Held from filling ux.mail to reading the reply: the keyboard thread and the GPU driver call the firmware too. */
+static LCK_GRP_DECLARE(ux_mail_grp, "bcm2711_mbox");
+static LCK_MTX_DECLARE(ux_mail_lock, &ux_mail_grp);
 
 /* A firmware property call (mailbox channel 8) in ux.mail, words[0] its size in bytes. False: no reply. */
 static bool
@@ -125,6 +127,24 @@ ux_mbox(void)
 	return false;
 }
 
+/* The same for code outside this file (iokit/Kernel/MiniV3D.cpp): count words in and out, words[0] the size in bytes. */
+bool bcm2711_fw_property(uint32_t *words, unsigned count);
+bool
+bcm2711_fw_property(uint32_t *words, unsigned count)
+{
+	if (count < 6 || count > sizeof(ux.mail) / 4) {
+		return false;
+	}
+	lck_mtx_lock(&ux_mail_lock);
+	bzero(ux.mail, sizeof(ux.mail));
+	bcopy(words, ux.mail, count * 4);
+	bool ok = ux_mbox() && ux.mail[1] == 0x80000000U;
+	bcopy(ux.mail, words, count * 4);
+	lck_mtx_unlock(&ux_mail_lock);
+	return ok;
+}
+
+/* Reset the Pi 4 PCIe bridge and ask VideoCore to reload VL805 firmware. */
 static bool
 ux_pcie(void)
 {
@@ -160,13 +180,17 @@ ux_pcie(void)
 	ux_write(p + 0x18, 0x10100);
 	ux_write(p + 0x20, 0xc000c000);
 	ux_write(p + 4, 6);
+	lck_mtx_lock(&ux_mail_lock);
 	bzero(ux.mail, sizeof(ux.mail));
 	ux.mail[0] = 28;
 	ux.mail[2] = 0x00030058;
 	ux.mail[3] = ux.mail[4] = 4;
 	ux.mail[5] = 1U << 20;
-	if (!ux_mbox() || ux.mail[1] != 0x80000000U) {
-		printf("usbroot: VL805 firmware notification failed (%x)\n", ux.mail[1]);
+	bool told = ux_mbox() && ux.mail[1] == 0x80000000U;
+	uint32_t code = ux.mail[1];
+	lck_mtx_unlock(&ux_mail_lock);
+	if (!told) {
+		printf("usbroot: VL805 firmware notification failed (%x)\n", code);
 		return false;
 	}
 	delay(100000);

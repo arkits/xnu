@@ -21,3 +21,4 @@ iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
 iokit/Kernel/MiniFairPlay.cpp				optional iokitcpp
 iokit/Kernel/MiniIOHIDResource.cpp			optional iokitcpp
 iokit/Kernel/MiniIOReport.cpp				optional iokitcpp
+iokit/Kernel/MiniV3D.cpp					optional iokitcpp

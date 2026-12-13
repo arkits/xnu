@@ -640,16 +640,18 @@ static uint64_t uk_perf_at, uk_perf_traps, uk_perf_instrs;
 static bool
 uk_fw_get(uint32_t tag, uint32_t id, unsigned word, uint32_t *val)
 {
+	lck_mtx_lock(&ux_mail_lock);
 	bzero(ux.mail, sizeof(ux.mail));
 	ux.mail[0] = 8 * 4;
 	ux.mail[2] = tag;
 	ux.mail[3] = 8;
 	ux.mail[5] = id;
-	if (!ux_mbox() || ux.mail[1] != 0x80000000U || !(ux.mail[4] & 0x80000000U)) {
-		return false;
+	bool ok = ux_mbox() && ux.mail[1] == 0x80000000U && (ux.mail[4] & 0x80000000U);
+	if (ok) {
+		*val = ux.mail[word];
 	}
-	*val = ux.mail[word];
-	return true;
+	lck_mtx_unlock(&ux_mail_lock);
+	return ok;
 }
 
 static unsigned
@@ -692,6 +694,7 @@ uk_perf_report(void)
 	 * The firmware still caps it on under-voltage or heat (the throttled bits).
 	 */
 	if (max && (set != max || !uk_perf_at)) {
+		lck_mtx_lock(&ux_mail_lock);
 		bzero(ux.mail, sizeof(ux.mail));
 		ux.mail[0] = 9 * 4;
 		ux.mail[2] = 0x00038002;                /* SET_CLOCK_RATE */
@@ -700,8 +703,10 @@ uk_perf_report(void)
 		ux.mail[6] = max;
 		ux.mail[7] = 0;                         /* skip_setting_turbo: no */
 		bool ok = ux_mbox() && ux.mail[1] == 0x80000000U;
+		uint32_t now_hz = ok ? ux.mail[6] : 0;
+		lck_mtx_unlock(&ux_mail_lock);
 		printf("pi: ARM clock set to %u MHz: %s (now %u MHz)\n", max / 1000000, ok ? "ok" : "failed",
-		    ok ? ux.mail[6] / 1000000 : 0);
+		    now_hz / 1000000);
 		(void)uk_fw_get(0x00030002, 3, 6, &set);
 	}
 	if (!uk_perf_at) {
