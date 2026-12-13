@@ -612,4 +612,5 @@ ux_xfer(bool read, uint64_t lba, unsigned count, void *buf)
 	return 0;
 }
 
+#include "bcm_usb_hid.h"
 #include "bcm_usb_kbd.h"

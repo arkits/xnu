@@ -3,10 +3,12 @@
  *
  * On a Pi 4 every USB 2.0 and 1.1 device sits behind the VIA USB 2.0 hub inside the VL805 (only SuperSpeed
  * devices reach the controller's own ports), so a keyboard -- low or full speed -- is found by enumerating that
- * hub and addressed through its transaction translator. A boot-protocol keyboard on a root port works too
- * (QEMU without a hub). A kernel thread polls the keyboard's interrupt endpoint every 10 ms and turns its boot
- * reports into the bytes a serial terminal sends, fed to cons_cinput(): tvOS takes them through /dev/tvpi-keys
- * exactly as it takes the serial console's (arrows move the focus, Return selects, Escape is Menu, h Home).
+ * hub and addressed through its transaction translator. A keyboard on a root port works too (QEMU without a
+ * hub). Any HID interface with keyboard or consumer keys will do: its report descriptor says where they are
+ * (bcm_usb_hid.h), so an air-mouse remote's Back and Home (consumer keys) work as well as a keyboard's. A kernel
+ * thread polls the interrupt endpoint and turns the reports into the bytes a serial terminal sends, fed to
+ * cons_cinput(): tvOS takes them through /dev/tvpi-keys exactly as it takes the serial console's (arrows move
+ * the focus, Return selects, Escape/Back is Menu, h/Home is Home).
  *
  * Everything runs under sd_lock, which also serialises the disk. A keyboard that fails or goes away loses its
  * slot; the thread looks for one again every second. Nothing here can fail the disk (ux_failed).
@@ -23,6 +25,8 @@ static struct ux_dev uk_hub, uk_kbd;
 static unsigned uk_hub_ports, uk_kbd_hubport, uk_mps;
 static bool uk_hub_seen[16], uk_root_seen[32];
 static uint8_t uk_prev[6];
+static struct uh_layout uk_layout;      /* where the keyboard's keys are in its reports */
+static struct uh_state uk_hstate;
 static unsigned uk_rep_usage;           /* a held arrow, repeated */
 static uint64_t uk_rep_at;
 static int uk_chan;
@@ -158,7 +162,34 @@ uk_arm(void)
 	ux_doorbell(ux_kslot, ux_kdci);
 }
 
-/* A boot keyboard? Then configure it and start its interrupt endpoint. */
+/* A HID interface from the configuration descriptor. */
+struct uk_hid {
+	unsigned iface, sub, proto, ep, mps, interval, rdlen;
+};
+
+/* Where its keys are: from its report descriptor, else (a boot keyboard) the boot protocol. */
+static bool
+uk_hid_layout(struct ux_dev *d, const struct uk_hid *h)
+{
+	if (h->rdlen && h->rdlen <= sizeof(ux.desc) && uk_ctl(d, 0x81, 6, 0x2200, h->iface, h->rdlen) &&
+	    uh_parse(ux.desc, h->rdlen, &uk_layout)) {
+		return true;
+	}
+	if (h->sub == 1 && h->proto == 1) {
+		if (!uk_ctl(d, 0x21, 0x0b, 0, h->iface, 0)) {   /* SET_PROTOCOL boot */
+			UK_LOG("SET_PROTOCOL refused; reading its reports as boot reports\n");
+		}
+		uh_boot_layout(&uk_layout);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * A keyboard, or a remote with keys? Any HID interface whose reports carry keyboard or consumer keys: boot
+ * keyboards, and air-mouse remotes whose one interface mixes keyboard, consumer, mouse and system reports.
+ * Then configure it and start its interrupt endpoint.
+ */
 static bool
 uk_keyboard(struct ux_dev *d)
 {
@@ -166,35 +197,44 @@ uk_keyboard(struct ux_dev *d)
 	if (!total) {
 		return false;
 	}
-	unsigned config = ux.desc[5], iface = 0, ep = 0, mps = 0, interval = 0;
-	bool in_kbd = false, found = false;
+	unsigned config = ux.desc[5], nc = 0;
+	struct uk_hid c[4], *cur = NULL;
 	for (unsigned i = 0; i + 2 <= total;) {
 		const uint8_t *x = &ux.desc[i];
 		if (x[0] < 2 || x[0] > total - i) {
 			return false;
 		}
 		if (x[1] == 4 && x[0] >= 9) {
-			in_kbd = !found && x[5] == 3 && x[6] == 1 && x[7] == 1;
-			if (in_kbd) {
-				iface = x[2];
-				found = true;
+			cur = NULL;
+			if (x[5] == 3 && x[3] == 0 && nc < 4) {         /* HID, alternate setting 0 */
+				cur = &c[nc++];
+				*cur = (struct uk_hid){ .iface = x[2], .sub = x[6], .proto = x[7] };
 			}
-		} else if (x[1] == 5 && x[0] >= 7 && in_kbd && !ep && (x[2] & 0x80) && (x[3] & 3) == 3) {
-			ep = x[2] & 15;
-			mps = (x[4] | (x[5] << 8)) & 0x7ff;
-			interval = x[6];
+		} else if (x[1] == 0x21 && x[0] >= 9 && cur && x[6] == 0x22) {
+			cur->rdlen = x[7] | (x[8] << 8);
+		} else if (x[1] == 5 && x[0] >= 7 && cur && !cur->ep && (x[2] & 0x80) && (x[3] & 3) == 3) {
+			cur->ep = x[2] & 15;
+			cur->mps = (x[4] | (x[5] << 8)) & 0x7ff;
+			cur->interval = x[6];
 		}
 		i += x[0];
 	}
-	if (!ep || !mps) {
+	if (!nc || !uk_ctl(d, 0, 9, config, 0, 0)) {
 		return false;
 	}
-	if (!uk_ctl(d, 0, 9, config, 0, 0)) {
+	const struct uk_hid *h = NULL;
+	for (unsigned pass = 0; pass < 2 && !h; pass++) {       /* keyboards (protocol 1) first */
+		for (unsigned k = 0; k < nc && !h; k++) {
+			if (c[k].ep && c[k].mps && (c[k].proto == 1) == (pass == 0) && uk_hid_layout(d, &c[k])) {
+				h = &c[k];
+			}
+		}
+	}
+	if (!h) {
+		(void)uk_config(d);     /* back into ux.desc for uk_describe */
 		return false;
 	}
-	if (!uk_ctl(d, 0x21, 0x0b, 0, iface, 0)) {   /* SET_PROTOCOL boot; a keyboard already in it may refuse */
-		UK_LOG("SET_PROTOCOL refused; using the reports as they come\n");
-	}
+	unsigned ep = h->ep, mps = h->mps, interval = h->interval;
 
 	unsigned dci = ep * 2 + 1, ival;
 	if (d->speed >= 3) {
@@ -227,8 +267,11 @@ uk_keyboard(struct ux_dev *d)
 	ux_kdci = dci;
 	ux_kdone = false;
 	uk_arm();
-	UK_LOG("keyboard on port %u%s (slot %u, endpoint %u, %s speed)\n", d->rootport,
-	    d->route ? " behind the hub" : "", d->slot, ep, d->speed == 2 ? "low" : d->speed == 1 ? "full" : "high");
+	bzero(&uk_hstate, sizeof(uk_hstate));
+	UK_LOG("keyboard on port %u%s (slot %u, endpoint %u, %s speed, interface %u: keys in report %u%s, consumer keys %s)\n",
+	    d->rootport, d->route ? " behind the hub" : "", d->slot, ep,
+	    d->speed == 2 ? "low" : d->speed == 1 ? "full" : "high", h->iface,
+	    uk_layout.keys.id, uk_layout.keys.present ? "" : " (none)", uk_layout.cons.present ? "yes" : "no");
 	return true;
 }
 
@@ -274,6 +317,27 @@ uk_hub_status(unsigned p, uint32_t *st)
 	return true;
 }
 
+/* Why a device was not taken: its IDs and interfaces (ux.desc still holds its configuration). */
+static void
+uk_describe(const char *where, unsigned n, const uint8_t dd[18])
+{
+	UK_LOG("%s %u: %04x:%04x class %u, not a boot keyboard\n", where, n, dd[8] | (dd[9] << 8),
+	    dd[10] | (dd[11] << 8), dd[4]);
+	if (ux.desc[1] != 2) {
+		return;
+	}
+	unsigned total = MIN((unsigned)(ux.desc[2] | (ux.desc[3] << 8)), (unsigned)sizeof(ux.desc));
+	for (unsigned i = 0; i + 2 <= total && ux.desc[i] >= 2; i += ux.desc[i]) {
+		const uint8_t *x = &ux.desc[i];
+		if (x[1] == 4 && x[0] >= 9) {
+			UK_LOG("  interface %u: class %u/%u/%u, %u endpoints\n", x[2], x[5], x[6], x[7], x[4]);
+		} else if (x[1] == 5 && x[0] >= 7) {
+			UK_LOG("    endpoint %02x type %u size %u interval %u\n", x[2], x[3] & 3,
+			    (x[4] | (x[5] << 8)) & 0x7ff, x[6]);
+		}
+	}
+}
+
 /* Reset hub port p and address what is there; a keyboard becomes uk_kbd. */
 static void
 uk_hub_port(unsigned p)
@@ -305,12 +369,15 @@ uk_hub_port(unsigned p)
 	    tt ? uk_hub.slot : 0, tt ? p : 0)) {
 		return;
 	}
-	if (uk_device_descriptor(&d, dd) && uk_keyboard(&d)) {
+	if (!uk_device_descriptor(&d, dd)) {
+		UK_LOG("hub port %u: no device descriptor\n", p);
+	} else if (uk_keyboard(&d)) {
 		uk_kbd = d;
 		uk_kbd_hubport = p;
 		return;
+	} else {
+		uk_describe("hub port", p, dd);
 	}
-	UK_LOG("hub port %u: not a boot keyboard\n", p);
 	uk_disable(&d);
 }
 
@@ -359,13 +426,17 @@ uk_root_port(unsigned i)
 				uk_hub = d;
 				return;
 			}
+			UK_LOG("root port %u: hub setup failed\n", i);
 		} else if (uk_keyboard(&d)) {
 			uk_kbd = d;
 			uk_kbd_hubport = 0;
 			return;
+		} else {
+			uk_describe("root port", i, dd);
 		}
+	} else {
+		UK_LOG("root port %u: no device descriptor\n", i);
 	}
-	UK_LOG("root port %u: no hub or boot keyboard\n", i);
 	uk_disable(&d);
 }
 
@@ -445,6 +516,7 @@ uk_key(unsigned usage, bool shift, char *out, unsigned room)
 	case 0x52: seq = "\033[A"; break;
 	case 0x58: seq = "\r"; break;           /* keypad Enter */
 	case 0x4a: seq = "h"; break;            /* Home: the tvOS Home button */
+	case 0x65: seq = "m"; break;            /* Application (a remote's Menu button): Menu */
 	default:
 		if (usage >= 0x04 && usage <= 0x38) {
 			one[0] = (shift ? uk_shift : uk_plain)[usage - 4];
@@ -535,11 +607,14 @@ uk_poll(char *out, unsigned room)
 		return 0;
 	}
 	unsigned len = uk_mps > ux_klen ? uk_mps - ux_klen : 0;
-	uint8_t r[8];
+	uint8_t r[sizeof(ux.kreport)], boot[8];
 	ux_sync(ux.kreport, sizeof(ux.kreport));
 	memcpy(r, ux.kreport, sizeof(r));
 	uk_arm();
-	return uk_report(r, MIN(len, (unsigned)sizeof(r)), out, room);
+	if (!uh_report(&uk_layout, &uk_hstate, r, MIN(len, (unsigned)sizeof(r)), boot)) {
+		return 0;
+	}
+	return uk_report(boot, sizeof(boot), out, room);
 }
 
 /* A held arrow again, 400 ms after it went down and then every 150 ms. */
