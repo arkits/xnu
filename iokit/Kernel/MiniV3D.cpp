@@ -288,6 +288,8 @@ struct V3DJob {
 	struct drm_v3d_submit_tfu tfu;
 	V3DBuffer ** buffers;
 	uint32_t bufferCount;
+	uint64_t queuedAt;              /* microseconds */
+	bool queueWasEmpty;             /* (the V3D had nothing to do when it came) */
 };
 
 #define V3D_SLOT                0x20000U        /* a buffer's address is a multiple of 128 KiB (as Linux has it) */
@@ -332,6 +334,8 @@ static struct {
 	uint64_t zeroChecked, notZero;                          /* (boot-arg v3d_zerocheck=1) */
 	uint64_t poolEvicted;
 	uint64_t madeLockUs, mmuFillUs, mmuFlushUs;              /* (of the page table step) */
+	uint64_t submits, submitUs, submitMostUs;               /* inside submit(), in the program's thread */
+	uint64_t idleStarts, idleLagUs, idleLagMostUs;          /* queued to an idle V3D: until the job thread began it */
 	/* buffers taken from the pool instead (and the microseconds that took), and those in it now */
 	uint64_t reused, reusedUs;
 	uint32_t pooled;
@@ -1294,6 +1298,8 @@ jobQueue(V3DJob * job)
 {
 	job->number = ++gQueued;
 	job->next = NULL;
+	job->queuedAt = microseconds();
+	job->queueWasEmpty = gFirst == NULL;
 	if (gLast != NULL) {
 		gLast->next = job;
 	} else {
@@ -1365,7 +1371,13 @@ jobsTell(void)
 		    "binner memory %llu, MMU %llu; woken %llu by interrupt, %llu by time; %u buffers, %llu MB\n",
 		    (microseconds() - told) / USEC_PER_SEC, gStat.lists - lists, (gStat.binUs - binUs) / 1000,
 		    (gStat.renderUs - renderUs) / 1000, gStat.tfus - tfus, (gStat.tfuUs - tfuUs) / 1000, gStat.failed, gStat.resets,
-		    gStat.outOfMemory, gStat.violations, gStat.byInterrupt, gStat.byTime, gStat.buffers, gStat.bufferBytes >> 20);		if (gStat.surfaces != 0 || gStat.surfacesRefused != 0) {
+		    gStat.outOfMemory, gStat.violations, gStat.byInterrupt, gStat.byTime, gStat.buffers, gStat.bufferBytes >> 20);		if (gStat.submits != 0) {
+			hakios_tl("v3d: %llu jobs handed in, %llu us each in the kernel (%llu at most); %llu came to an idle V3D and began "
+			    "%llu us later (%llu at most)\n", gStat.submits, gStat.submitUs / gStat.submits, gStat.submitMostUs,
+			    gStat.idleStarts, gStat.idleStarts != 0 ? gStat.idleLagUs / gStat.idleStarts : 0, gStat.idleLagMostUs);
+			gStat.submits = gStat.submitUs = gStat.submitMostUs = gStat.idleStarts = gStat.idleLagUs = gStat.idleLagMostUs = 0;
+		}
+		if (gStat.surfaces != 0 || gStat.surfacesRefused != 0) {
 			hakios_tl("v3d: surfaces: %llu made buffers, %llu refused; %llu times named by a job; %llu jobs waited for the display\n",
 			    gStat.surfaces, gStat.surfacesRefused, gStat.surfaceJobs, gStat.shownWaits);
 		}
@@ -1408,6 +1420,12 @@ jobs(void *, wait_result_t)
 			}
 		}
 		V3DJob * job = gFirst;
+		if (job->queueWasEmpty) {
+			const uint64_t lag = microseconds() - job->queuedAt;
+			gStat.idleStarts++;
+			gStat.idleLagUs += lag;
+			gStat.idleLagMostUs = lag > gStat.idleLagMostUs ? lag : gStat.idleLagMostUs;
+		}
 		IOLockUnlock(gLock);
 
 		bool ok = !gDead && (job->forTFU ? runTFU(job) : runLists(job));
@@ -1635,6 +1653,8 @@ public:
 	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits * options, IOMemoryDescriptor ** memory) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
+	virtual IOExternalTrap * getTargetAndTrapForIndex(IOService ** target, UInt32 index) APPLE_KEXT_OVERRIDE;
+	IOReturn trapCall(void * selector, void * data, void * size, void *, void *, void *);
 };
 
 OSDefineMetaClassAndStructors(MiniV3DUserClient, IOUserClient);
@@ -1770,6 +1790,7 @@ IOReturn
 MiniV3DUserClient::submit(V3DJob * job, const uint32_t * handles, uint32_t count, uint32_t outSync, uint64_t * number)
 {
 	IOReturn ret = kIOReturnSuccess;
+	const uint64_t began = microseconds();
 
 	job->buffers = count != 0 ? IONew(V3DBuffer *, count) : NULL;
 	job->bufferCount = count;
@@ -1816,6 +1837,10 @@ MiniV3DUserClient::submit(V3DJob * job, const uint32_t * handles, uint32_t count
 			*sync(outSync) = *number + 1;
 		}
 	}
+	const uint64_t took = microseconds() - began;
+	gStat.submits++;
+	gStat.submitUs += took;
+	gStat.submitMostUs = took > gStat.submitMostUs ? took : gStat.submitMostUs;
 	IOLockUnlock(gLock);
 	if (ret != kIOReturnSuccess) {
 		jobFree(job);
@@ -2081,6 +2106,51 @@ MiniV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 	if (ret == kIOReturnSuccess && args->structureOutput != NULL) {
 		args->structureOutputSize = MIN(args->structureOutputSize, (uint32_t) size);
 		bcopy(&r, args->structureOutput, args->structureOutputSize);
+	}
+	return ret;
+}
+
+/*
+ * The same calls as externalMethod, by IOConnectTrap3(connection, 0, selector, data, size): no Mach message to the
+ * kernel and back, which on the Pi cost far more than the call itself (a job handed in: 10 us of 200). The struct is
+ * read and written back in place. Everything a client holds is under gLock, so these need no lock of the client's.
+ */
+IOExternalTrap *
+MiniV3DUserClient::getTargetAndTrapForIndex(IOService ** target, UInt32 index)
+{
+	static IOExternalTrap trap = { NULL, (IOTrap) &MiniV3DUserClient::trapCall };
+
+	if (index != 0) {
+		return NULL;
+	}
+	*target = this;
+	return &trap;
+}
+
+IOReturn
+MiniV3DUserClient::trapCall(void * selector, void * data, void * size, void *, void *, void *)
+{
+	uint64_t buf[64];
+	IOExternalMethodArguments args;
+	const size_t n = (size_t) (uintptr_t) size;
+	IOReturn ret;
+
+	if (n > sizeof(buf)) {
+		return kIOReturnBadArgument;
+	}
+	if (n != 0 && copyin((user_addr_t) (uintptr_t) data, buf, n) != 0) {
+		return kIOReturnBadArgument;
+	}
+	bzero(&args, sizeof(args));
+	args.version = kIOExternalMethodArgumentsCurrentVersion;
+	args.selector = (uint32_t) (uintptr_t) selector;
+	args.structureInput = buf;
+	args.structureInputSize = (uint32_t) n;
+	args.structureOutput = buf;
+	args.structureOutputSize = (uint32_t) n;
+	ret = externalMethod(args.selector, &args, NULL, NULL, NULL);
+	if (ret == kIOReturnSuccess && n != 0 && copyout(buf, (user_addr_t) (uintptr_t) data, args.structureOutputSize) != 0) {
+		ret = kIOReturnBadArgument;
 	}
 	return ret;
 }
