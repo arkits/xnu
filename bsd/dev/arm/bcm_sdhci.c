@@ -534,6 +534,47 @@ sd_ensure_ready(void)
 	return ret;
 }
 
+/*
+ * tvpi: what the stick is asked for, written down every ten seconds that it is asked for something: reads and writes,
+ * their bytes and microseconds (each transfer waits for the stick, in the thread that asked), by size (< 16 KB, 64 KB,
+ * 256 KB, more) and the longest. An app that takes seconds to open waits here, or not.
+ */
+static struct {
+	uint64_t count[2], bytes[2], us[2], most[2], bySize[2][4];
+	uint64_t since;
+} ux_stat;
+
+static void
+ux_note(bool read, uint32_t bytes, uint64_t us)
+{
+	uint64_t now;
+	unsigned r = read ? 0 : 1;
+
+	ux_stat.count[r]++;
+	ux_stat.bytes[r] += bytes;
+	ux_stat.us[r] += us;
+	ux_stat.most[r] = us > ux_stat.most[r] ? us : ux_stat.most[r];
+	ux_stat.bySize[r][bytes < 16384 ? 0 : bytes < 65536 ? 1 : bytes < 262144 ? 2 : 3]++;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	now /= 1000;
+	if (ux_stat.since == 0) {
+		ux_stat.since = now;
+	}
+	if (now - ux_stat.since < 10000000) {
+		return;
+	}
+	for (r = 0; r < 2; r++) {
+		if (ux_stat.count[r] != 0) {
+			printf("usbroot: %llu s: %llu %s, %llu KB in %llu ms (%llu us each, %llu at most); by size (< 16 KB, 64, 256, "
+			    "more) %llu %llu %llu %llu\n", (now - ux_stat.since) / 1000000, ux_stat.count[r], r ? "writes" : "reads",
+			    ux_stat.bytes[r] >> 10, ux_stat.us[r] / 1000, ux_stat.us[r] / ux_stat.count[r], ux_stat.most[r],
+			    ux_stat.bySize[r][0], ux_stat.bySize[r][1], ux_stat.bySize[r][2], ux_stat.bySize[r][3]);
+		}
+	}
+	bzero(&ux_stat, sizeof(ux_stat));
+	ux_stat.since = now;
+}
+
 static void
 sd_strategy(buf_t bp)
 {
@@ -576,7 +617,12 @@ sd_strategy(buf_t bp)
 	lck_mtx_lock(&sd_lock);
 	err = ENOTSUP;
 	if (ux_active) {
+		uint64_t began = mach_absolute_time(), us;
+
 		err = ux_xfer(is_read, off / SD_SECTOR, count / SD_SECTOR, vaddr);
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &us);
+		us /= 1000;
+		ux_note(is_read, count, us);
 	} else if (sd_dma) {
 		err = sd_xfer_dma(is_read, off / SD_SECTOR, count / SD_SECTOR, (vm_offset_t)vaddr);
 	}

@@ -293,7 +293,11 @@ struct V3DJob {
 	uint32_t bufferCount;
 	uint64_t queuedAt;              /* microseconds */
 	bool queueWasEmpty;             /* (the V3D had nothing to do when it came) */
+	int pid;                        /* the program that handed it in */
 };
+
+extern "C" int proc_selfpid(void);
+extern "C" void proc_name(int pid, char * buf, int size);
 
 #define V3D_SLOT                0x20000U        /* a buffer's address is a multiple of 128 KiB (as Linux has it) */
 #define V3D_SLOTS               (1U << 15)
@@ -334,6 +338,14 @@ static struct {
 	/* tvpi: each list's time, by how long (< 100 us, 250, 500, 1000, 2000, 4000, 8000, more), and how its end was seen:
 	 * while spinning, woken by the interrupt, or woken by time (the V3D idle up to gPollUs before that) */
 	uint64_t binBy[8], renderBy[8], endSpinning, endByInterrupt, endByTime;
+	/* tvpi: render lists by the pixels they cover (< 16 K, 64 K, 256 K, 1 M, more; and not said), as Mesa says in
+	 * SUBMIT_CL's pad (tvpi: the thousands of pixels, and bits for load, store, clear), and the microseconds they took;
+	 * those that load what was there before; by the program that handed them in; and the longest */
+	uint64_t renderBySize[6], renderUsBySize[6], renderLoads, renderLoadsUs, renderPixelsK;
+	struct { int pid; uint64_t lists, us; } renderByPid[6];
+	uint64_t renderMostUs;
+	uint32_t renderMostBytes;
+	int renderMostPid;
 	/* buffers made (CREATE_BO): how many, their bytes, the microseconds it took in all and the longest (since the last line) */
 	uint64_t made, madeBytes, madeUs, madeMostUs;
 	uint64_t madeWireUs, madeMapUs, madeFlushUs, madeMMUUs;  /* (where madeUs went) */
@@ -1279,8 +1291,32 @@ runLists(V3DJob * job)
 		wr(gCore, CLE_CT1QBA, cl.rcl_start);
 		wr(gCore, CLE_CT1QEA, cl.rcl_end);
 		ok = listWait(1, NULL);
-		gStat.renderBy[timeBucket(microseconds() - began)]++;
-		gStat.renderUs += microseconds() - began;
+		const uint64_t us = microseconds() - began;
+		const uint32_t bytes = cl.rcl_end - cl.rcl_start;
+		const uint32_t k = cl.pad & 0xfffff;
+		const unsigned size = !(cl.pad & (1u << 23)) ? 5 : k < 16 ? 0 : k < 64 ? 1 : k < 256 ? 2 : k < 1024 ? 3 : 4;
+		if ((cl.pad & (1u << 23)) && (cl.pad & (1u << 20))) {
+			gStat.renderLoads++;
+			gStat.renderLoadsUs += us;
+		}
+		gStat.renderPixelsK += (cl.pad & (1u << 23)) ? k : 0;
+		gStat.renderBy[timeBucket(us)]++;
+		gStat.renderUs += us;
+		gStat.renderBySize[size]++;
+		gStat.renderUsBySize[size] += us;
+		for (unsigned i = 0; i < 6; i++) {
+			if (gStat.renderByPid[i].pid == job->pid || gStat.renderByPid[i].lists == 0 || i == 5) {
+				gStat.renderByPid[i].pid = job->pid;
+				gStat.renderByPid[i].lists++;
+				gStat.renderByPid[i].us += us;
+				break;
+			}
+		}
+		if (us > gStat.renderMostUs) {
+			gStat.renderMostUs = us;
+			gStat.renderMostBytes = cl.pad;
+			gStat.renderMostPid = job->pid;
+		}
 	}
 	if (ok && (cl.flags & DRM_V3D_SUBMIT_CL_FLUSH_CACHE)) {
 		cachesClean();
@@ -1421,6 +1457,31 @@ jobsTell(void)
 		    gStat.renderBy[5], gStat.renderBy[6], gStat.renderBy[7], gStat.endSpinning, gStat.endByInterrupt, gStat.endByTime);
 		bzero(gStat.binBy, sizeof(gStat.binBy));
 		bzero(gStat.renderBy, sizeof(gStat.renderBy));
+		{
+			char line[400], name[24];
+			int used = snprintf(line, sizeof(line), "v3d: render lists by their pixels (< 16 K, 64 K, 256 K, 1 M, more, not "
+			    "said): %llu (%llu ms) %llu (%llu) %llu (%llu) %llu (%llu) %llu (%llu) %llu (%llu); %llu M pixels; %llu loaded "
+			    "what was there (%llu ms)\n",
+			    gStat.renderBySize[0], gStat.renderUsBySize[0] / 1000, gStat.renderBySize[1], gStat.renderUsBySize[1] / 1000,
+			    gStat.renderBySize[2], gStat.renderUsBySize[2] / 1000, gStat.renderBySize[3], gStat.renderUsBySize[3] / 1000,
+			    gStat.renderBySize[4], gStat.renderUsBySize[4] / 1000, gStat.renderBySize[5], gStat.renderUsBySize[5] / 1000,
+			    gStat.renderPixelsK >> 10, gStat.renderLoads, gStat.renderLoadsUs / 1000);
+			hakios_tl("%s", line);
+			used = snprintf(line, sizeof(line), "v3d: render lists by program:");
+			for (unsigned i = 0; i < 6 && gStat.renderByPid[i].lists != 0 && used < (int) sizeof(line) - 60; i++) {
+				name[0] = 0;
+				proc_name(gStat.renderByPid[i].pid, name, sizeof(name));
+				used += snprintf(line + used, sizeof(line) - used, " %s[%d] %llu (%llu ms)", name, gStat.renderByPid[i].pid,
+				    gStat.renderByPid[i].lists, gStat.renderByPid[i].us / 1000);
+			}
+			hakios_tl("%s; the longest %llu us (%u K pixels, flags %x, pid %d)\n", line, gStat.renderMostUs,
+			    gStat.renderMostBytes & 0xfffff, gStat.renderMostBytes >> 20, gStat.renderMostPid);
+			bzero(gStat.renderBySize, sizeof(gStat.renderBySize));
+			bzero(gStat.renderUsBySize, sizeof(gStat.renderUsBySize));
+			bzero(gStat.renderByPid, sizeof(gStat.renderByPid));
+			gStat.renderLoads = gStat.renderLoadsUs = gStat.renderPixelsK = 0;
+			gStat.renderMostUs = 0;
+		}
 		gStat.endSpinning = gStat.endByInterrupt = gStat.endByTime = 0;		if (gStat.submits != 0) {
 			hakios_tl("v3d: %llu jobs handed in, %llu us each in the kernel (%llu at most); %llu came to an idle V3D and began "
 			    "%llu us later (%llu at most)\n", gStat.submits, gStat.submitUs / gStat.submits, gStat.submitMostUs,
@@ -1908,6 +1969,7 @@ MiniV3DUserClient::submit(V3DJob * job, const uint32_t * handles, uint32_t count
 
 	job->buffers = count != 0 ? IONew(V3DBuffer *, count) : NULL;
 	job->bufferCount = count;
+	job->pid = proc_selfpid();
 	if (count != 0 && job->buffers == NULL) {
 		job->bufferCount = 0;
 		jobFree(job);
