@@ -13,6 +13,7 @@
  * Everything runs under sd_lock, which also serialises the disk. A keyboard that fails or goes away loses its
  * slot; the thread looks for one again every second. Nothing here can fail the disk (ux_failed).
  */
+#include <sys/sysctl.h>
 
 struct ux_dev {
 	unsigned slot, speed, rootport, route, mps0;
@@ -717,6 +718,14 @@ uk_cpu_mhz(void)
 	return ns ? (unsigned)((c1 - c0) * 1000 / ns) : 0;
 }
 
+/*
+ * The same figures for user space (DebugTV's Sensors page), as "name=value" with a space between: sysctl
+ * kern.tvpi_board. Empty until the first report. temp_mc is in thousandths of a degree C, throttled in hex.
+ */
+static char uk_board[200];
+SYSCTL_STRING(_kern, OID_AUTO, tvpi_board, CTLFLAG_RD | CTLFLAG_LOCKED, uk_board, sizeof(uk_board),
+    "the Raspberry Pi's clock, temperature and throttling, every 10 s");
+
 static void
 uk_perf_report(void)
 {
@@ -760,10 +769,15 @@ uk_perf_report(void)
 		printf("pi: SCTLR_EL1 %llx (D-cache %s, I-cache %s), MAIR_EL1 %llx\n", sctlr,
 		    (sctlr & 4) ? "on" : "OFF", (sctlr & 4096) ? "on" : "OFF", mair);
 	}
+	unsigned cpu_mhz = uk_cpu_mhz();
+	uint64_t traps_s = uk_perf_at ? (traps - uk_perf_traps) / 10 : 0;
+	uint64_t instrs_s = uk_perf_at ? (instrs - uk_perf_instrs) / 10 : 0;
 	printf("pi: ARM clock %u MHz (firmware measured %u, max %u), CPU cycles %u MHz, %u.%u C, throttled %x, "
-	    "crypto traps %llu/s for %llu instructions/s\n", set / 1000000, measured / 1000000, max / 1000000, uk_cpu_mhz(), temp / 1000,
-	    (temp % 1000) / 100, throttled, uk_perf_at ? (traps - uk_perf_traps) / 10 : 0,
-	    uk_perf_at ? (instrs - uk_perf_instrs) / 10 : 0);
+	    "crypto traps %llu/s for %llu instructions/s\n", set / 1000000, measured / 1000000, max / 1000000, cpu_mhz, temp / 1000,
+	    (temp % 1000) / 100, throttled, traps_s, instrs_s);
+	snprintf(uk_board, sizeof(uk_board), "clock_mhz=%u measured_mhz=%u max_mhz=%u cpu_mhz=%u temp_mc=%u throttled=%x "
+	    "crypto_traps=%llu crypto_instrs=%llu", set / 1000000, measured / 1000000, max / 1000000, cpu_mhz, temp, throttled,
+	    traps_s, instrs_s);
 	if (uk_perf_at) {
 		uk_ce_report(traps - uk_perf_traps);
 	}
