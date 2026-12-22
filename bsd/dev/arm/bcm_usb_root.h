@@ -631,6 +631,19 @@ ux_xfer(bool read, uint64_t lba, unsigned count, void *buf)
 		unsigned sectors = MIN(count, 128U);
 		unsigned n = sectors * SD_SECTOR;
 		if (!read) {
+			static uint32_t slow = UINT32_MAX;      /* usbslow_us: as slow as a real stick, in QEMU */
+
+			if (slow == UINT32_MAX && !PE_parse_boot_argn("usbslow_us", &slow, sizeof(slow))) {
+				slow = 0;
+			}
+			if (slow != 0) {
+				uint64_t until;
+
+				clock_interval_to_deadline(slow, NSEC_PER_USEC, &until);
+				while (mach_absolute_time() < until) {
+					delay(10);
+				}
+			}
 			memcpy(ux_data, ptr, n);
 		}
 		if (ux_scsi(read ? 0x28 : 0x2a, UX_ROOT_LBA + lba, n)) {

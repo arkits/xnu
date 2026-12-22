@@ -72,6 +72,9 @@ enum {
 	kFBMethodGetProtectionOptions   = 82,
 };
 
+/* bcm_usb_queue.h: the USB stick is written to when no new frame has come for a while. */
+extern "C" uint64_t tvpi_frame_at;
+
 /* The swap request (IOMobileFramebufferSwapEnd): 0x46c bytes, of which we read these. */
 #define SWAP_SIZE               0x46c
 #define SWAP_ID                 0x50
@@ -2673,6 +2676,7 @@ IOMobileFramebuffer::reportFrameTimes(void)
 void
 IOMobileFramebuffer::present(const uint8_t * swap)
 {
+	tvpi_frame_at = mach_absolute_time();
 	AbsoluteTime deadline;
 
 	uint64_t now = mach_absolute_time(), period, pause;

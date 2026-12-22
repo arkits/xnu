@@ -36,6 +36,9 @@
 #include <sys/proc.h>
 #include <sys/uio.h>
 #include <sys/errno.h>
+#include <sys/reboot.h>
+#include <sys/vnode.h>
+#include <vm/vm_kern_xnu.h>
 #include <miscfs/devfs/devfs.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -515,6 +518,8 @@ sd_xfer(bool is_read, uint64_t lba, uint32_t count, uint32_t *buf)
 
 #include "bcm_usb_root.h"
 
+static void uq_start(void);
+
 static int
 sd_ensure_ready(void)
 {
@@ -527,6 +532,7 @@ sd_ensure_ready(void)
 		sd_state = err == 0 ? 1 : -1;
 		if (usb && err == 0) {
 			ux_kbd_start();
+			uq_start();
 		}
 	}
 	ret = sd_state == 1 ? 0 : ENXIO;
@@ -542,7 +548,82 @@ sd_ensure_ready(void)
 static struct {
 	uint64_t count[2], bytes[2], us[2], most[2], bySize[2][4];
 	uint64_t since;
+	uint64_t flushes, flush_us;     /* SYNCHRONIZE CACHE: the stick is as busy */
 } ux_stat;
+
+/* Who writes, and what: by the file's name (its volume's own structures: "-") and the program whose thread it is. */
+static struct ux_writer {
+	char file[28], who[20];
+	uint32_t count;
+	uint64_t bytes, us;
+} ux_writers[96];
+static uint32_t ux_writers_lost;
+static LCK_MTX_DECLARE(sd_note_lock, &sd_lck_grp);      /* the writers' table; after sd_lock */
+
+static void
+ux_note_writer(buf_t bp, uint32_t bytes, uint64_t us)
+{
+	vnode_t vp = buf_vnode(bp);
+	const char *name = vp != NULL ? vnode_getname(vp) : NULL;
+	const char *file = name != NULL ? name : "-";
+	char who[20];
+
+	proc_selfname(who, sizeof(who));
+	for (unsigned i = 0; i < sizeof(ux_writers) / sizeof(ux_writers[0]); i++) {
+		struct ux_writer *w = &ux_writers[i];
+
+		if (w->count == 0) {
+			strlcpy(w->file, file, sizeof(w->file));
+			strlcpy(w->who, who, sizeof(w->who));
+		} else if (strncmp(w->file, file, sizeof(w->file) - 1) != 0 || strncmp(w->who, who, sizeof(w->who)) != 0) {
+			continue;
+		}
+		w->count++;
+		w->bytes += bytes;
+		w->us += us;
+		goto out;
+	}
+	ux_writers_lost++;
+out:
+	if (name != NULL) {
+		vnode_putname(name);
+	}
+}
+
+static void
+ux_tell_writers(void)
+{
+	for (unsigned line = 0; line < 3; line++) {
+		char text[330];
+		int n = 0;
+
+		text[0] = 0;
+		for (unsigned k = 0; k < 4; k++) {
+			struct ux_writer *most = NULL;
+
+			for (unsigned i = 0; i < sizeof(ux_writers) / sizeof(ux_writers[0]); i++) {
+				if (ux_writers[i].count != 0 && (most == NULL || ux_writers[i].bytes > most->bytes)) {
+					most = &ux_writers[i];
+				}
+			}
+			if (most == NULL || most->bytes == 0) {
+				break;
+			}
+			n += scnprintf(text + n, sizeof(text) - n, "%s%s by %s %u, %llu KB, %llu ms", k ? "; " : "", most->file,
+			    most->who, most->count, most->bytes >> 10, most->us / 1000);
+			most->bytes = 0;
+		}
+		if (n == 0) {
+			break;
+		}
+		printf("usbroot: written: %s\n", text);
+	}
+	if (ux_writers_lost != 0) {
+		printf("usbroot: written: %u more\n", ux_writers_lost);
+	}
+	bzero(ux_writers, sizeof(ux_writers));
+	ux_writers_lost = 0;
+}
 
 static void
 ux_note(bool read, uint32_t bytes, uint64_t us)
@@ -571,9 +652,18 @@ ux_note(bool read, uint32_t bytes, uint64_t us)
 			    ux_stat.bySize[r][0], ux_stat.bySize[r][1], ux_stat.bySize[r][2], ux_stat.bySize[r][3]);
 		}
 	}
+	if (ux_stat.flushes != 0) {
+		printf("usbroot: %llu s: %llu flushes in %llu ms\n", (now - ux_stat.since) / 1000000, ux_stat.flushes,
+		    ux_stat.flush_us / 1000);
+	}
+	lck_mtx_lock(&sd_note_lock);
+	ux_tell_writers();
+	lck_mtx_unlock(&sd_note_lock);
 	bzero(&ux_stat, sizeof(ux_stat));
 	ux_stat.since = now;
 }
+
+#include "bcm_usb_queue.h"
 
 static void
 sd_strategy(buf_t bp)
@@ -614,6 +704,38 @@ sd_strategy(buf_t bp)
 	}
 
 	bool is_read = (buf_flags(bp) & B_READ) != 0;
+	if (ux_active && uq_size != 0) {
+		uint64_t lba = off / SD_SECTOR, began = mach_absolute_time(), us;
+		bool all = false;
+
+		if (is_read) {
+			lck_mtx_lock(&uq_lock);
+			all = uq_look(lba, count / SD_SECTOR, (uint8_t *)vaddr);
+			lck_mtx_unlock(&uq_lock);
+			if (!all) {
+				lck_mtx_lock(&sd_lock);
+				began = mach_absolute_time();
+				err = ux_xfer(true, lba, count / SD_SECTOR, vaddr);
+				uq_read_at = mach_absolute_time();
+				absolutetime_to_nanoseconds(uq_read_at - began, &us);
+				ux_note(true, count, us / 1000);
+				lck_mtx_lock(&uq_lock);
+				(void)uq_look(lba, count / SD_SECTOR, (uint8_t *)vaddr);
+				lck_mtx_unlock(&uq_lock);
+				lck_mtx_unlock(&sd_lock);
+			}
+		} else {
+			err = uq_write(lba, count / SD_SECTOR, (const uint8_t *)vaddr);
+			absolutetime_to_nanoseconds(mach_absolute_time() - began, &us);
+			lck_mtx_lock(&sd_note_lock);
+			ux_note_writer(bp, count, us / 1000);
+			lck_mtx_unlock(&sd_note_lock);
+			if (get_system_inshutdown()) {
+				uq_drain();
+			}
+		}
+		goto done;
+	}
 	lck_mtx_lock(&sd_lock);
 	err = ENOTSUP;
 	if (ux_active) {
@@ -622,6 +744,11 @@ sd_strategy(buf_t bp)
 		err = ux_xfer(is_read, off / SD_SECTOR, count / SD_SECTOR, vaddr);
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &us);
 		us /= 1000;
+		if (!is_read) {
+			lck_mtx_lock(&sd_note_lock);
+			ux_note_writer(bp, count, us);
+			lck_mtx_unlock(&sd_note_lock);
+		}
 		ux_note(is_read, count, us);
 	} else if (sd_dma) {
 		err = sd_xfer_dma(is_read, off / SD_SECTOR, count / SD_SECTOR, (vm_offset_t)vaddr);
@@ -644,6 +771,7 @@ sd_strategy(buf_t bp)
 		}
 	}
 	lck_mtx_unlock(&sd_lock);
+done:
 	buf_unmap(bp);
 
 	if (err) {
@@ -717,9 +845,20 @@ sd_ioctl(dev_t dev, u_long cmd, caddr_t data, int is_char)
 		return 0;
 	case DKIOCSYNCHRONIZE:
 	case DKIOCSYNCHRONIZECACHE:
+		if (ux_active && uq_size != 0) {
+			int err = uq_flush();
+			if (get_system_inshutdown()) {
+				uq_drain();
+			}
+			return err;
+		}
 		if (ux_active) {
 			lck_mtx_lock(&sd_lock);
+			uint64_t began = mach_absolute_time(), ns;
 			int err = ux_flush();
+			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+			ux_stat.flushes++;
+			ux_stat.flush_us += ns / 1000;
 			lck_mtx_unlock(&sd_lock);
 			return err;
 		}
