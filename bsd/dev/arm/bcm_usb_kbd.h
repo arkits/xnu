@@ -6,9 +6,9 @@
  * hub and addressed through its transaction translator. A keyboard on a root port works too (QEMU without a
  * hub). Any HID interface with keyboard or consumer keys will do: its report descriptor says where they are
  * (bcm_usb_hid.h), so an air-mouse remote's Back and Home (consumer keys) work as well as a keyboard's. A kernel
- * thread polls the interrupt endpoint and turns the reports into the bytes a serial terminal sends, fed to
- * cons_cinput(): tvOS takes them through /dev/tvpi-keys exactly as it takes the serial console's (arrows move
- * the focus, Return selects, Escape/Back is Menu, h/Home is Home).
+ * thread polls the interrupt endpoint. While a program holds /dev/tvpi-hid open (tvpi_keys.c; in tvOS that is
+ * libtvpi) it gets each key going down and up. Otherwise the keys become the bytes a serial terminal sends, fed to
+ * cons_cinput(), for the console's shell.
  *
  * Everything runs under sd_lock, which also serialises the disk. A keyboard that fails or goes away loses its
  * slot; the thread looks for one again every second. Nothing here can fail the disk (ux_failed).
@@ -28,6 +28,8 @@ static bool uk_hub_seen[16], uk_root_seen[32];
 static uint8_t uk_prev[6];
 static struct uh_layout uk_layout;      /* where the keyboard's keys are in its reports */
 static struct uh_state uk_hstate;
+static uint32_t uk_told[18];            /* the keys /dev/tvpi-hid's reader knows are down (page << 16 | usage) */
+static unsigned uk_ntold;
 static unsigned uk_rep_usage;           /* a held arrow, repeated */
 static uint64_t uk_rep_at;
 static int uk_chan;
@@ -583,6 +585,35 @@ uk_report(const uint8_t *r, unsigned len, char *out, unsigned room)
 	return n;
 }
 
+extern bool tvpi_hid_event(uint32_t page_usage, bool down);
+
+/* Tell /dev/tvpi-hid's reader what changed: first what went up. False: nobody reads it. */
+static bool
+uk_tell(const uint32_t *now, unsigned n)
+{
+	static const uint32_t none;     /* page 0: only asks whether there is a reader */
+	if (!tvpi_hid_event(none, false)) {
+		uk_ntold = 0;
+		return false;
+	}
+	for (unsigned up = 0; up < 2; up++) {
+		const uint32_t *a = up ? now : uk_told, *b = up ? uk_told : now;
+		unsigned na = up ? n : uk_ntold, nb = up ? uk_ntold : n;
+		for (unsigned i = 0; i < na; i++) {
+			bool both = false;
+			for (unsigned j = 0; j < nb; j++) {
+				both |= a[i] == b[j];
+			}
+			if (!both) {
+				(void)tvpi_hid_event(a[i], up != 0);
+			}
+		}
+	}
+	memcpy(uk_told, now, n * sizeof(now[0]));
+	uk_ntold = n;
+	return true;
+}
+
 /* Under sd_lock: take a finished report, if any, and send the next request. */
 static unsigned
 uk_poll(char *out, unsigned room)
@@ -613,6 +644,12 @@ uk_poll(char *out, unsigned room)
 	memcpy(r, ux.kreport, sizeof(r));
 	uk_arm();
 	if (!uh_report(&uk_layout, &uk_hstate, r, MIN(len, (unsigned)sizeof(r)), boot)) {
+		return 0;
+	}
+	uint32_t down[18];
+	if (uk_tell(down, uh_down(&uk_hstate, down))) {
+		uk_rep_usage = 0;
+		memcpy(uk_prev, boot + 2, sizeof(uk_prev));
 		return 0;
 	}
 	return uk_report(boot, sizeof(boot), out, room);
@@ -809,6 +846,9 @@ uk_thread(__unused void *arg, __unused wait_result_t wr)
 				if (ux_kslot) {
 					uk_check_present();
 				} else {
+					if (uk_ntold) {
+						(void)uk_tell(uk_told, 0);      /* unplugged with keys down */
+					}
 					uk_scan();
 				}
 				next_check = mach_absolute_time() + uk_ms(1000);

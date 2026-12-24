@@ -282,6 +282,7 @@ extern void bcm2711_irq_test_start(void);
 #endif
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
 extern void tvpi_keys_init(void);
+extern void tvpi_audio_init(void);
 extern void bcm_genet_init(void);
 extern void tvpi_vnet_init(void);
 #endif
@@ -829,6 +830,7 @@ bsd_init(void)
 #endif
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
 	tvpi_keys_init();               /* /dev/tvpi-keys: serial keystrokes for tvOS's window server */
+	tvpi_audio_init();              /* /dev/tvpi-audio: sound on HDMI */
 #endif
 
 #if CONFIG_DTRACE

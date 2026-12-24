@@ -132,7 +132,8 @@ uh_consumer_key(unsigned u)
 
 /* Keyboard and consumer keys down, kept apart because they come in different reports. */
 struct uh_state {
-	uint8_t mods, keys[6], cons[2];
+	uint8_t mods, keys[6];
+	uint16_t cons[4];
 };
 
 /*
@@ -172,9 +173,9 @@ uh_report(const struct uh_layout *l, struct uh_state *s, const uint8_t *r, unsig
 		used = true;
 	}
 	if (l->cons.present && l->cons.id == id) {
-		uint8_t c[2] = {0};
-		for (unsigned i = 0, n = 0; i < l->cons.count && n < 2; i++) {
-			uint8_t k = uh_consumer_key(uh_bits(r, len, l->cons.off + i * l->cons.bits, l->cons.bits));
+		uint16_t c[4] = {0};
+		for (unsigned i = 0, n = 0; i < l->cons.count && n < 4; i++) {
+			uint16_t k = (uint16_t)uh_bits(r, len, l->cons.off + i * l->cons.bits, l->cons.bits);
 			if (k) {
 				c[n++] = k;
 			}
@@ -191,8 +192,30 @@ uh_report(const struct uh_layout *l, struct uh_state *s, const uint8_t *r, unsig
 	for (unsigned i = 0; i < 6 && s->keys[i]; i++) {
 		boot[2 + n++] = s->keys[i];
 	}
-	for (unsigned i = 0; i < 2 && s->cons[i] && n < 6; i++) {
-		boot[2 + n++] = s->cons[i];
+	for (unsigned i = 0; i < 4 && s->cons[i] && n < 6; i++) {
+		uint8_t k = uh_consumer_key(s->cons[i]);
+		if (k) {
+			boot[2 + n++] = k;
+		}
 	}
 	return true;
+}
+
+/* The keys down in s, as usage page << 16 | usage; returns how many (at most 18). */
+static unsigned
+uh_down(const struct uh_state *s, uint32_t out[18])
+{
+	unsigned n = 0;
+	for (unsigned i = 0; i < 8; i++) {
+		if (s->mods & (1U << i)) {
+			out[n++] = 0x70000 | (0xe0 + i);
+		}
+	}
+	for (unsigned i = 0; i < 6 && s->keys[i]; i++) {
+		out[n++] = 0x70000 | s->keys[i];
+	}
+	for (unsigned i = 0; i < 4 && s->cons[i]; i++) {
+		out[n++] = 0xc0000 | s->cons[i];
+	}
+	return n;
 }

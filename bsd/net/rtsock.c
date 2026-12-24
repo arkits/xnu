@@ -910,6 +910,13 @@ rt_setexpire(struct rtentry *rt, uint64_t expiry)
 		rt->rt_rmx.rmx_expire =
 		    (int32_t)(expiry + rt->base_calendartime -
 		    rt->base_uptime);
+		/*
+		 * Without a clock chip the calendar starts at 0 with the system, and in the first second or two this can be 0,
+		 * which means "never" and does not go with rt_expire (rtrequest_common_locked() panics on the pair).
+		 */
+		if (rt->rt_rmx.rmx_expire == 0) {
+			rt->rt_rmx.rmx_expire = 1;
+		}
 	} else {
 		rt->rt_rmx.rmx_expire = 0;
 	}

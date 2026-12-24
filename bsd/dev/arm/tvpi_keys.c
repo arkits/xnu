@@ -1,13 +1,19 @@
 /*
- * tvpi_keys.c -- /dev/tvpi-keys: the serial console's keystrokes, for the tvOS window server.
+ * tvpi_keys.c -- the keys of the serial console and of a USB keyboard, for the tvOS window server.
  *
- * QEMU's raspi4b has no USB keyboard and no Bluetooth remote, but its serial port does take input. While a program
- * holds /dev/tvpi-keys open, every byte typed on the serial console goes there instead of to /dev/console's tty
- * (which nothing in tvOS reads). libtvpi, running inside backboardd, reads the bytes and turns them into HID
- * keyboard events: arrows move the focus, Return selects, Escape is Menu (userland/libtvpi in the rpi-xnu project).
+ * /dev/tvpi-keys: QEMU's raspi4b has no USB keyboard and no Bluetooth remote, but its serial port does take input.
+ * While a program holds the device open, every byte typed on the serial console goes there instead of to /dev/console's
+ * tty (which nothing in tvOS reads).
+ *
+ * /dev/tvpi-hid: while a program holds it open, each key of the USB keyboard or remote (bcm_usb_kbd.h) going down or up
+ * is 8 bytes there: usage page and usage (uint16_t each, as in the HID usage tables), then 1 for down or 0 for up
+ * (uint32_t). Without a reader those keys are bytes on the serial console.
+ *
+ * libtvpi, running inside backboardd, reads both and makes HID keyboard events of them (userland/libtvpi in the
+ * rpi-xnu project).
  *
  *   open():  one reader at a time (EBUSY otherwise); anyone may open it (mode 0666: backboardd runs as mobile)
- *   read():  blocks until at least one byte is there (O_NONBLOCK: EWOULDBLOCK), returns as many as fit
+ *   read():  blocks until there is something (O_NONBLOCK: EWOULDBLOCK), returns as much as fits
  *   close(): keystrokes go back to the console's tty
  */
 #include <pexpert/arm64/board_config.h>
@@ -30,87 +36,110 @@
 
 static LCK_GRP_DECLARE(tk_lck_grp, "tvpi_keys");
 static LCK_MTX_DECLARE(tk_lock, &tk_lck_grp);
-static uint8_t tk_ring[TK_RING];
-static uint32_t tk_head, tk_tail;       /* bytes are taken at head, put at tail; equal: empty */
-static bool tk_open;
-static uint32_t tk_dropped;
+static struct tk {
+	const char *name, *what;
+	uint8_t ring[TK_RING];
+	uint32_t head, tail;            /* bytes are taken at head, put at tail; equal: empty */
+	bool open;
+} tk_devs[2] = {                        /* by minor number */
+	{ .name = "tvpi-keys", .what = "serial input" },
+	{ .name = "tvpi-hid", .what = "the USB keyboard" },
+};
+
+/* All of data or none of it; true if somebody has the device open. */
+static bool
+tk_put(struct tk *k, const void *data, uint32_t length)
+{
+	lck_mtx_lock(&tk_lock);
+	bool taken = k->open;
+	if (taken && length != 0 && (k->head - k->tail - 1) % TK_RING >= length) {
+		for (uint32_t i = 0; i < length; i++) {
+			k->ring[k->tail] = ((const uint8_t *)data)[i];
+			k->tail = (k->tail + 1) % TK_RING;
+		}
+		wakeup(k);
+	}
+	lck_mtx_unlock(&tk_lock);
+	return taken;
+}
 
 /* From the serial console's input thread (cons_cinput): true if the byte was taken here. */
 bool tvpi_keys_take(char ch);
 bool
 tvpi_keys_take(char ch)
 {
-	bool taken = false;
+	return tk_put(&tk_devs[0], &ch, 1);
+}
 
-	lck_mtx_lock(&tk_lock);
-	if (tk_open) {
-		uint32_t next = (tk_tail + 1) % TK_RING;
+/* From the USB keyboard's thread: a key (usage page << 16 | usage; 0: none, only a question). True: somebody reads them. */
+bool tvpi_hid_event(uint32_t page_usage, bool down);
+bool
+tvpi_hid_event(uint32_t page_usage, bool down)
+{
+	const struct {
+		uint16_t page, usage;
+		uint32_t down;
+	} event = { (uint16_t)(page_usage >> 16), (uint16_t)page_usage, down };
 
-		if (next != tk_head) {
-			tk_ring[tk_tail] = (uint8_t)ch;
-			tk_tail = next;
-			wakeup(tk_ring);
-		} else {
-			tk_dropped++;
-		}
-		taken = true;
-	}
-	lck_mtx_unlock(&tk_lock);
-	return taken;
+	return tk_put(&tk_devs[1], &event, page_usage != 0 ? sizeof(event) : 0);
 }
 
 static int
-tk_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, proc_t p)
+tk_dev_open(dev_t dev, __unused int flags, __unused int devtype, proc_t p)
 {
+	struct tk *k = &tk_devs[minor(dev)];
 	int error = 0;
 
 	lck_mtx_lock(&tk_lock);
-	if (tk_open) {
+	if (k->open) {
 		error = EBUSY;
 	} else {
-		tk_open = true;
-		tk_head = tk_tail = 0;
+		k->open = true;
+		k->head = k->tail = 0;
 	}
 	lck_mtx_unlock(&tk_lock);
 	if (error == 0) {
-		printf("tvpi-keys: serial input goes to %s[%d] now\n", proc_best_name(p), proc_pid(p));
+		printf("%s: %s goes to %s[%d] now\n", k->name, k->what, proc_best_name(p), proc_pid(p));
 	}
 	return error;
 }
 
 static int
-tk_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+tk_dev_close(dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
 {
+	struct tk *k = &tk_devs[minor(dev)];
+
 	lck_mtx_lock(&tk_lock);
-	tk_open = false;
-	wakeup(tk_ring);
+	k->open = false;
+	wakeup(k);
 	lck_mtx_unlock(&tk_lock);
-	printf("tvpi-keys: closed; serial input goes to the console again\n");
+	printf("%s: closed; %s goes to the console again\n", k->name, k->what);
 	return 0;
 }
 
 static int
-tk_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
+tk_dev_read(dev_t dev, struct uio *uio, int ioflag)
 {
+	struct tk *k = &tk_devs[minor(dev)];
 	uint8_t buffer[64];
 	uint32_t n = 0;
 	int error = 0;
 
 	lck_mtx_lock(&tk_lock);
-	while (tk_head == tk_tail && tk_open) {
+	while (k->head == k->tail && k->open) {
 		if (ioflag & IO_NDELAY) {
 			lck_mtx_unlock(&tk_lock);
 			return EWOULDBLOCK;
 		}
-		error = msleep(tk_ring, &tk_lock, PCATCH | PSOCK, "tvpikeys", NULL);
+		error = msleep(k, &tk_lock, PCATCH | PSOCK, "tvpikeys", NULL);
 		if (error != 0) {
 			lck_mtx_unlock(&tk_lock);
 			return error;
 		}
 	}
-	while (tk_head != tk_tail && n < sizeof(buffer) && n < uio_resid(uio)) {
-		buffer[n++] = tk_ring[tk_head];
-		tk_head = (tk_head + 1) % TK_RING;
+	while (k->head != k->tail && n < sizeof(buffer) && n < uio_resid(uio)) {
+		buffer[n++] = k->ring[k->head];
+		k->head = (k->head + 1) % TK_RING;
 	}
 	lck_mtx_unlock(&tk_lock);
 	if (n != 0) {
@@ -152,8 +181,10 @@ tvpi_keys_init(void)
 		printf("tvpi-keys: cdevsw_add failed\n");
 		return;
 	}
-	if (devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "tvpi-keys") == NULL) {
-		printf("tvpi-keys: devfs_make_node failed\n");
+	for (int i = 0; i < 2; i++) {
+		if (devfs_make_node(makedev(major, i), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "%s", tk_devs[i].name) == NULL) {
+			printf("%s: devfs_make_node failed\n", tk_devs[i].name);
+		}
 	}
 }
 
