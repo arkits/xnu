@@ -246,8 +246,10 @@ ux_event(uint32_t *status, uint32_t *flags)
 	if ((f & 1) != ux_ccs) {
 		return false;
 	}
+	/* (it may have come between the sync and the look: the whole of it from memory, not half from before) */
+	ux_sync(t, sizeof(*t));
 	*status = t->status;
-	*flags = f;
+	*flags = t->flags;
 	if (++ux_evt == UX_TRBS) {
 		ux_evt = 0;
 		ux_ccs ^= 1;

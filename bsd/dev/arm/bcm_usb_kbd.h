@@ -786,6 +786,8 @@ uk_perf_report(void)
 	uk_perf_at = now + uk_ms(10000);
 }
 
+#include "bcm_pi_mem.h"
+
 extern void cons_cinput(char ch);
 
 static void
@@ -816,6 +818,7 @@ uk_thread(__unused void *arg, __unused wait_result_t wr)
 		for (unsigned i = 0; i < n; i++) {
 			cons_cinput(keys[i]);
 		}
+		pm_report();
 		(void)tsleep(&uk_chan, PZERO, "usbkbd", 1);
 	}
 }

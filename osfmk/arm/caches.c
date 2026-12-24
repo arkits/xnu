@@ -34,6 +34,7 @@
 #include <mach/machine.h>
 #include <mach/machine/vm_param.h>
 #include <mach_kdp.h>
+#include <pexpert/pexpert.h>
 #include <kdp/kdp_udp.h>
 #include <arm/caches_internal.h>
 #include <arm/cpuid.h>
@@ -337,6 +338,24 @@ void
 platform_cache_idle_enter(
 	void)
 {
+#if defined(BCM2711) || defined(BCM2712)
+	/*
+	 * tvpi: a Cortex-A72/A76 keeps its caches through WFI and goes on answering the other processors' snoops, so
+	 * there is nothing to write back. Cleaning and invalidating the whole L1 data cache here made every wait start
+	 * the thread that ended it with an empty one. (idleflush=1: as it was.)
+	 */
+	static int idle_flush = -1;
+
+	if (idle_flush < 0) {
+		int asked = 0;
+
+		(void) PE_parse_boot_argn("idleflush", &asked, sizeof(asked));
+		idle_flush = asked != 0;
+	}
+	if (!idle_flush) {
+		return;
+	}
+#endif
 	platform_cache_disable();
 
 	/*
