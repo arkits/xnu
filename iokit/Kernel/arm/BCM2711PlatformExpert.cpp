@@ -77,6 +77,7 @@ BCM2711PlatformExpert::start(IOService *provider)
 		MiniIOHIDResourceStart();
 		MiniIOReportStart();
 		MiniV3DStart();
+		MiniHEVCStart();
 	}
 	return result;
 }
