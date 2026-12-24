@@ -221,11 +221,10 @@ PE_initialize_console(PE_Video * info, int op)
 	static int last_console = -1;
 
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
-	/* The first userspace frame takes over the existing boot framebuffer.
-	 * Keep serial output, but stop painting its mirror over subsequent frames. */
+	/* The first userspace frame takes the framebuffer: the log goes on to the UART only. */
 	if (op == kPEGraphicsMode && info == NULL) {
-		extern void tvpi_early_fb_stop(void);
-		tvpi_early_fb_stop();
+		extern void tvpi_screen_log_stop(void);
+		tvpi_screen_log_stop();
 	}
 #endif
 
@@ -291,16 +290,7 @@ PE_init_iokit(void)
 	uint32_t        load_kernel_start_value = 0;
 	uint32_t        populate_registry_time_value = 0;
 
-#if defined(ARM64_BOARD_CONFIG_BCM2711)
-	extern void tvpi_trace(const char *msg, bool hold);
-	tvpi_trace("PE_init_iokit: PE_init_printf (vcattach)", true);
-#endif
 	PE_init_printf(TRUE);
-#if defined(ARM64_BOARD_CONFIG_BCM2711)
-	tvpi_trace("PE_init_iokit: vcattach returned", true);
-	extern void tvpi_early_fb_resume(void);
-	tvpi_early_fb_resume();
-#endif
 
 	printf("iBoot version: %s\n", iBoot_version);
 #if defined(TARGET_OS_OSX) && defined(__arm64__)
@@ -561,16 +551,9 @@ PE_init_platform(boolean_t vm_initialized, void *args)
 	}
 }
 
-#if defined(ARM64_BOARD_CONFIG_BCM2711)
-extern void tvpi_early_fb_note(const char *msg);
-#endif
-
 void
 PE_create_console(void)
 {
-#if defined(ARM64_BOARD_CONFIG_BCM2711)
-	tvpi_early_fb_note("XNU: video console starting\n");
-#endif
 	/*
 	 * Check the head of VRAM for a panic log saved on last panic.
 	 * Do this before the VRAM is trashed.

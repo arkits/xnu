@@ -664,154 +664,67 @@ pl011_uart_transmit_ready(void)
 
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
 /*
- * Real-Pi 4 bring-up without a serial cable: from the moment the UART is
- * mapped (right after arm_vm_init) until the video console is created, draw
- * everything sent to the UART on the boot framebuffer too, below the
- * loader's lines, in white on black (opaque: the Pi 4's HVS honours alpha).
- * The ACT LED goes on when this starts. Mirroring stops once the video
- * console has painted a screenful of its own (vc_paint_char), so a
- * failure inside the console's own start still shows here.
+ * The boot log on the screen, for a Pi 4 without a serial cable: what is sent to the UART is
+ * drawn on the boot framebuffer too, until the first userspace frame takes it
+ * (PE_initialize_console). XNU's own video console is off: the loader sets v_display.
  */
 extern unsigned char iso_font[];
-static volatile uint32_t *tvpi_early_fb;
-static uint32_t tvpi_fb_stride, tvpi_fb_cols, tvpi_fb_rows, tvpi_fb_col, tvpi_fb_row;
-static bool tvpi_early_fb_on;
+static volatile uint32_t *screen_log;           /* NULL: off */
+static uint32_t screen_log_stride, screen_log_cols, screen_log_rows, screen_log_col, screen_log_row;
 
 static void
-tvpi_early_fb_clear_row(uint32_t row)
+screen_log_putc(uint8_t c)
 {
-	volatile uint32_t *line = tvpi_early_fb + (uint64_t)row * 16 * tvpi_fb_stride;
-	for (uint64_t p = 0; p < (uint64_t)16 * tvpi_fb_stride; p++) {
-		line[p] = 0xFF000000U;
-	}
-}
+	volatile uint32_t *const fb = screen_log;
 
-static void
-tvpi_early_fb_putc(uint8_t c)
-{
-	if (c == '\r') {
-		tvpi_fb_col = 0;
+	if (fb == NULL) {
 		return;
 	}
-	if (c == '\n' || tvpi_fb_col >= tvpi_fb_cols) {
-		tvpi_fb_col = 0;
-		tvpi_fb_row = tvpi_fb_row + 1 >= tvpi_fb_rows ? 10 : tvpi_fb_row + 1;
-		tvpi_early_fb_clear_row(tvpi_fb_row);
+	if (c == '\r') {
+		screen_log_col = 0;
+		return;
+	}
+	if (c == '\n' || screen_log_col >= screen_log_cols) {
+		/* the next row, back to the top after the last: no scrolling */
+		screen_log_col = 0;
+		screen_log_row = (screen_log_row + 1) % screen_log_rows;
+		volatile uint32_t *line = fb + (uint64_t)screen_log_row * 16 * screen_log_stride;
+		for (uint32_t p = 0; p < 16 * screen_log_stride; p++) {
+			line[p] = 0xFF000000U;  /* opaque: the Pi 4's display hardware honours alpha */
+		}
 		if (c == '\n') {
 			return;
 		}
 	}
-	const unsigned char *glyph = &iso_font[c * 16];
-	volatile uint32_t *cell = tvpi_early_fb + (uint64_t)tvpi_fb_row * 16 * tvpi_fb_stride + tvpi_fb_col * 8;
-	for (int y = 0; y < 16; y++) {
+	volatile uint32_t *cell = fb + (uint64_t)screen_log_row * 16 * screen_log_stride + screen_log_col * 8;
+	for (int y = 0; y < 16; y++, cell += screen_log_stride) {
 		for (int x = 0; x < 8; x++) {
-			cell[(uint64_t)y * tvpi_fb_stride + x] = ((glyph[y] >> x) & 1) ? 0xFFFFFFFFU : 0xFF000000U;
+			cell[x] = ((iso_font[c * 16 + y] >> x) & 1) ? 0xFFFFFFFFU : 0xFF000000U;
 		}
 	}
-	tvpi_fb_col++;
+	screen_log_col++;
 }
 
 static void
-tvpi_early_fb_setup(void)
+screen_log_start(void)
 {
-	PE_Video *v = &PE_state.video;
+	const PE_Video *v = &PE_state.video;
 	uint64_t phys = v->v_baseAddr & ~3UL;
-	if (phys == 0 || v->v_depth != 32 || v->v_rowBytes == 0 || v->v_height < 16 * 12) {
+
+	if (phys == 0 || v->v_depth != 32 || v->v_rowBytes == 0 || v->v_height < 16) {
 		return;
 	}
-	tvpi_early_fb = (volatile uint32_t *)ml_io_map_wcomb(phys, round_page(v->v_rowBytes * v->v_height));
-	tvpi_fb_stride = (uint32_t)(v->v_rowBytes / 4);
-	tvpi_fb_cols = (uint32_t)(v->v_width / 8);
-	tvpi_fb_rows = (uint32_t)(v->v_height / 16);
-	tvpi_fb_row = 9;                /* below the loader's lines */
-	tvpi_fb_col = 0;
-	tvpi_early_fb_on = true;
-	tvpi_early_fb_putc('\n');
-
-	volatile uint32_t *gpio = (volatile uint32_t *)ml_io_map(0xFE200000UL, PAGE_SIZE);
-	gpio[0x10 / 4] = (gpio[0x10 / 4] & ~(7U << 6)) | (1U << 6);
-	gpio[0x20 / 4] = 1U << 10;      /* ACT LED on */
-	const char *hello = "XNU: UART mapped; mirroring the serial console here\n";
-	while (*hello) {
-		tvpi_early_fb_putc((uint8_t)*hello++);
-	}
+	screen_log_stride = (uint32_t)(v->v_rowBytes / 4);
+	screen_log_cols = (uint32_t)(v->v_width / 8);
+	screen_log_rows = (uint32_t)(v->v_height / 16);
+	screen_log = (volatile uint32_t *)ml_io_map_wcomb(phys, round_page(v->v_rowBytes * v->v_height));
 }
 
-void tvpi_early_fb_note(const char *msg);
+void tvpi_screen_log_stop(void);
 void
-tvpi_early_fb_note(const char *msg)
+tvpi_screen_log_stop(void)
 {
-	if (tvpi_early_fb_on) {
-		while (*msg) {
-			tvpi_early_fb_putc((uint8_t)*msg++);
-		}
-	}
-}
-
-/*
- * Real-Pi bring-up trace: draw msg on the second-to-last text row of the boot
- * framebuffer (yellow on red), whatever the console is doing, and push it out to
- * memory. With boot-arg tvpi_hold=1, a trace with hold set waits ~0.7 s so a phone
- * camera catches it (for a Pi without a serial cable; about 9 s of boot in all).
- */
-void tvpi_trace(const char *msg, bool hold);
-void
-tvpi_trace(const char *msg, bool hold)
-{
-	if (tvpi_early_fb == NULL) {
-		return;
-	}
-	uint32_t row = tvpi_fb_rows - 2;
-	uint32_t col = 0;
-	for (; col < tvpi_fb_cols; col++) {
-		uint8_t c = *msg ? (uint8_t)*msg++ : ' ';
-		const unsigned char *glyph = &iso_font[c * 16];
-		volatile uint32_t *cell = tvpi_early_fb + (uint64_t)row * 16 * tvpi_fb_stride + col * 8;
-		for (int y = 0; y < 16; y++) {
-			for (int x = 0; x < 8; x++) {
-				cell[(uint64_t)y * tvpi_fb_stride + x] = ((glyph[y] >> x) & 1) ? 0xFFFFFF00U : 0xFFC00000U;
-			}
-		}
-	}
-	__asm__ volatile ("dsb sy" ::: "memory");
-	static int hold_arg = -1;
-	if (hold_arg < 0) {
-		uint32_t v = 0;
-		hold_arg = PE_parse_boot_argn("tvpi_hold", &v, sizeof(v)) && v;
-	}
-	if (hold && hold_arg) {
-		delay(700000);
-	}
-}
-
-/*
- * After vcattach the video console stops showing printf (it goes to the serial
- * console alone): mirror the UART on the framebuffer again, from the top, so
- * IOKit's start is visible on a real Pi without a serial cable.
- */
-void tvpi_early_fb_resume(void);
-void
-tvpi_early_fb_resume(void)
-{
-	if (tvpi_early_fb == NULL) {
-		return;
-	}
-	tvpi_fb_row = 0;
-	tvpi_fb_col = 0;
-	tvpi_early_fb_clear_row(0);
-	tvpi_early_fb_on = true;
-	const char *hello = "XNU: console attached; mirroring the serial console again\n";
-	while (*hello) {
-		tvpi_early_fb_putc((uint8_t)*hello++);
-	}
-}
-
-/* The video console has drawn on its own: stop mirroring. */
-void tvpi_early_fb_stop(void);
-void
-tvpi_early_fb_stop(void)
-{
-	tvpi_early_fb_on = false;
+	screen_log = NULL;
 }
 #endif
 
@@ -821,9 +734,7 @@ pl011_uart_transmit_data(uint8_t c)
 	uartdr_t uartdr = { .data = c };
 	pl011_registers->uartdr.raw = uartdr.raw;
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
-	if (tvpi_early_fb_on) {
-		tvpi_early_fb_putc(c);
-	}
+	screen_log_putc(c);
 #endif
 }
 
@@ -981,7 +892,7 @@ pl011_uart_setup(const DeviceTreeNode *const devicetree_node)
 	// Register the PL011 UART serial driver.
 	register_serial_functions(&pl011_uart_serial_functions);
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
-	tvpi_early_fb_setup();
+	screen_log_start();
 #endif
 }
 

@@ -480,41 +480,6 @@ LEXT(start_first_cpu)
 	msr		OSLAR_EL1, xzr
 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
 
-#if defined(ARM64_BOARD_CONFIG_BCM2711)
-	// Real-Pi 4 bring-up: three blinks of the ACT LED (GPIO 42) say XNU was
-	// entered. The MMU is still off, so the GPIO block is at its physical address.
-	movz	x9, #0xfe20, lsl #16
-	ldr		w10, [x9, #0x10]
-	bic		w10, w10, #(7 << 6)
-	orr		w10, w10, #(1 << 6)
-	str		w10, [x9, #0x10]
-	mov		w11, #(1 << 10)
-	mov		x12, #6							// three on/off pairs
-	mrs		x13, CNTFRQ_EL0
-	lsr		x13, x13, #2						// 250 ms
-	cbnz	x13, 1f
-	movz	x13, #0xfe60						// 13.5M ticks (54 MHz)
-	movk	x13, #0xcd, lsl #16
-1:
-	tst		x12, #1
-	b.ne	2f
-	str		w11, [x9, #0x20]					// GPSET1: on
-	b		3f
-2:
-	str		w11, [x9, #0x2c]					// GPCLR1: off
-3:
-	isb
-	mrs		x14, CNTPCT_EL0
-4:
-	isb
-	mrs		x15, CNTPCT_EL0
-	sub		x15, x15, x14
-	cmp		x15, x13
-	b.lo	4b
-	subs	x12, x12, #1
-	b.ne	1b
-#endif
-
 	mov		x20, x0
 	mov		x21, #0
 
