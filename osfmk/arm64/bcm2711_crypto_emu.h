@@ -14,6 +14,11 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#ifdef KERNEL
+#include <arm64/bcm2711_crypto_tables.h>
+#else
+#include "bcm2711_crypto_tables.h"
+#endif
 
 typedef union {
 	uint8_t  b[16];
@@ -50,26 +55,6 @@ static const uint8_t ce_sbox[256] = {
 	0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 };
 
-static uint8_t
-ce_inv_sbox(uint8_t x)
-{
-	static uint8_t inv[256];
-	static bool ready;
-	if (!ready) {
-		for (unsigned i = 0; i < 256; i++) {
-			inv[ce_sbox[i]] = (uint8_t)i;
-		}
-		ready = true;     /* idempotent: a racing CPU writes the same table */
-	}
-	return inv[x];
-}
-
-static uint8_t
-ce_xtime(uint8_t x)
-{
-	return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0));
-}
-
 /*
  * AES state byte r + 4c is row r, column c (FIPS-197 order, as the Arm ARM uses it); a column is a little-endian
  * 32-bit word, row 0 in its low byte. ShiftRows takes output byte i from byte ce_shift_rows[i] (InvShiftRows from
@@ -86,7 +71,7 @@ ce_aes_round(ce_vec_t *d, const ce_vec_t *n, bool decrypt)
 	s.d[1] = d->d[1] ^ n->d[1];
 	if (decrypt) {
 		for (unsigned i = 0; i < 16; i++) {
-			o.b[i] = ce_inv_sbox(s.b[ce_inv_shift_rows[i]]);
+			o.b[i] = ce_inv_sbox_table[s.b[ce_inv_shift_rows[i]]];
 		}
 	} else {
 		for (unsigned i = 0; i < 16; i++) {
@@ -381,6 +366,7 @@ typedef struct {
 	uint64_t pc;
 	uint32_t nzcv;          /* in bits 31:28, as in SPSR */
 	bool used_sp;           /* (for the tests) */
+	bool plain;             /* (for the tests) without bcm2711_crypto_fast.h */
 	ce_vec_t *v;            /* v[32] */
 } ce_cpu_t;
 
@@ -1120,8 +1106,29 @@ done:
 	return true;
 }
 
+#ifdef KERNEL
+#include <arm64/bcm2711_crypto_fast.h>
+#else
+#include "bcm2711_crypto_fast.h"
+#endif
+
+/* AESE then AESMC of the same register (or AESD then AESIMC), as corecrypto always has them: both at once */
+static inline bool
+ce_aes_pair(ce_cpu_t *c, uint32_t i, uint32_t next)
+{
+	const uint32_t rd = i & 31;
+
+	if ((i & 0xffffec00) != 0x4e284800 || next != (0x4e286800 | (i & 0x1000) | rd << 5 | rd)) {
+		return false;
+	}
+	ce_aes_round_mix(&c->v[rd], &c->v[(i >> 5) & 31], (i >> 12) & 1);
+	c->pc += 8;
+	return true;
+}
+
 /*
- * Run from c->pc for at most limit instructions. Returns how many ran; c is where the thread is to go on.
+ * Run from c->pc for at most limit instructions, and what bcm2711_crypto_fast.h does at once besides (at most 64 KB
+ * of data). Returns how many ran; c is where the thread is to go on.
  * Instructions are read 32 at a time, never across a 4 KiB boundary (the next page may not be mapped).
  */
 static unsigned
@@ -1129,7 +1136,7 @@ ce_run(ce_cpu_t *c, unsigned limit, ce_load_t ld, ce_store_t st)
 {
 	uint32_t code[32];
 	uint64_t base = 0, have = 0;
-	unsigned n = 0;
+	unsigned n = 0, fast = 0, bytes = c->plain ? 0 : 64 * 1024;
 
 	while (n < limit) {
 		if (c->pc < base || c->pc - base >= have) {
@@ -1143,12 +1150,27 @@ ce_run(ce_cpu_t *c, unsigned limit, ce_load_t ld, ce_store_t st)
 			base = c->pc;
 			have = want;
 		}
-		if (!ce_step(c, code[(c->pc - base) / 4], ld, st)) {
+		const uint32_t *i = &code[(c->pc - base) / 4];
+		if (!c->plain) {
+			if (c->pc + 4 - base < have && ce_aes_pair(c, i[0], i[1])) {
+				n += 2;
+				continue;
+			}
+			switch (i[0]) {
+			case 0x6e201ec0: case 0x3dc01c07: case 0x4cdf2840: case 0x3dc00040: case 0x4cdfa824: /* ce_loops[].first */
+				fast += ce_fast(c, i[0], &bytes, ld, st);
+				if (bytes < 128) {
+					return n + fast;        /* (other threads may want the processor) */
+				}
+				break;
+			}
+		}
+		if (!ce_step(c, i[0], ld, st)) {
 			break;
 		}
 		n++;
 	}
-	return n;
+	return n + fast;
 }
 
 #endif /* BCM2711_CRYPTO_EMU_H */

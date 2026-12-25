@@ -162,14 +162,16 @@ bcm2711_crypto_account(uint64_t pc)
  * bcm2711_crypto_emu.h, through the loads, counters and branches around the crypto instructions too, until an
  * instruction it does not know (usually the function's RET) or BCM2711_CE_RUN instructions; then it goes on on
  * the CPU from there. A trap costs far more than interpreting an instruction, and one AES block used to be ten
- * traps. bcm2711_ce_run=1 boot-arg: only the crypto and vector instructions that follow, as before.
+ * traps. The loops where the time goes (HTTPS, SHA1, SHA256, CRC32) are done at once (bcm2711_crypto_fast.h).
+ * bcm2711_ce_run=1 boot-arg: only the crypto and vector instructions that follow, as before; 2: every instruction
+ * by itself.
  */
 #define BCM2711_CE_RUN 4096
 #if HAS_APPLE_PAC
 #error "bcm2711_emulate_crypto writes the saved state without signing it"
 #endif
 
-static TUNABLE(uint32_t, bcm2711_ce_steps_only, "bcm2711_ce_run", 0);
+static TUNABLE(uint32_t, bcm2711_ce_how, "bcm2711_ce_run", 0);
 
 static int
 bcm2711_ce_load(uint64_t addr, void *to, size_t n)
@@ -221,14 +223,14 @@ bcm2711_emulate_crypto(arm_context_t *context)
 		return false;
 	}
 	ce_vec_t *v = (ce_vec_t *)context->ns.ns_64.v.q;
-	if (bcm2711_ce_steps_only) {
+	if (bcm2711_ce_how == 1) {
 		done = bcm2711_ce_steps(pc, v);
 		if (done == 0) {
 			return false;
 		}
 		add_saved_state_pc(state, 4 * done);
 	} else {
-		ce_cpu_t c = { .pc = pc, .v = v };
+		ce_cpu_t c = { .pc = pc, .v = v, .plain = bcm2711_ce_how == 2 };
 		for (unsigned r = 0; r < 29; r++) {
 			c.x[r] = get_saved_state_reg(state, r);
 		}
