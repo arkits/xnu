@@ -13,6 +13,7 @@ enum {
 	kHEVCAbout,                     /* struct tvpi_hevc_about */
 	kHEVCConfigure,                 /* struct tvpi_hevc_configure: memory for pictures of a size */
 	kHEVCDecode,                    /* struct tvpi_hevc_decode: one picture, and back when it is there */
+	kHEVCShow,                      /* struct tvpi_hevc_show: a frame as an IOSurface's contents */
 
 	/* IOConnectMapMemory64() types: frame N's pixels are type N */
 	kHEVCStream = 100,              /* the packets */
@@ -38,6 +39,17 @@ struct tvpi_hevc_decode {
 	uint8_t frame, collocated, motion, reserved;
 	uint32_t us[2], status;                         /* out: both phases' time; H_STATUS where the list stopped */
 	uint32_t done;                                  /* out: of the list */
+};
+
+/*
+ * What is shown of frame FRAME, from pixel LEFT, TOP on, is what IOSurface SURFACE has now: without a copy as long as nobody
+ * reads the surface's own memory. The frame's number is free for the next picture at once: it gets other memory then. The
+ * program must not read frames it has mapped any more.
+ */
+struct tvpi_hevc_show {
+	uint32_t frame, surface, left, top, width, height;
+	uint32_t copied;                                /* out: 1: it was copied at once */
+	uint32_t reserved;
 };
 
 struct tvpi_hevc_command { uint32_t address, data; };

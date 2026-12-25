@@ -108,6 +108,29 @@ struct minisurf_aux {
 
 #define MINISURF_AUX_OFFSET     0x400           /* of the aux structure inside the shared page */
 
+class MiniIOSurface;
+
+/*
+ * A film's picture where its decoder left it (MiniHEVC.cpp), in columns 128 bytes wide, which the Raspberry Pi 4's display
+ * controller reads as they are: no processor has to touch it. A surface that has one (MiniIOSurfaceSetFilm) stands for that
+ * picture, and its own pixels are old, until somebody wants to read them: then the picture is copied there, and the
+ * surface has it no more.
+ */
+class MiniFilmFrame : public OSObject
+{
+	OSDeclareAbstractStructors(MiniFilmFrame);
+
+public:
+	uint64_t        physical;               /* of the first column, all of them in one piece */
+	uint32_t        bytes;
+	uint32_t        bits, rows, column;     /* 8 or 10 a sample; luma's rows in a column; a column's bytes, luma and chroma */
+	uint32_t        left, top, width, height;       /* the part of it that is the picture: even numbers */
+	MiniIOSurface * of;                     /* the surface that has it, if one does (under the films' lock) */
+
+	/* The picture into a surface's two planes. */
+	virtual void copyTo(MiniIOSurface * surface) = 0;
+};
+
 class MiniIOSurface : public OSObject
 {
 	OSDeclareDefaultStructors(MiniIOSurface);
@@ -169,6 +192,7 @@ public:
 	 */
 	uint32_t                        kernelHolds;
 	uint64_t                        touched;
+	MiniFilmFrame *                 film;           /* what it stands for (held; under the films' lock), or NULL */
 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
 
 	virtual bool
@@ -239,6 +263,12 @@ bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t millisecond
  * drawn into them since this was last done (or a lock of the surface did it).
  */
 void            MiniIOSurfaceSyncForCPU(MiniIOSurface * surface);
+/* SURFACE stands for FRAME from now on; what it stood for before, if anything, is let go of. */
+void            MiniIOSurfaceSetFilm(MiniIOSurface * surface, MiniFilmFrame * frame);
+/* What it stands for, held for the caller, or NULL: its pixels are its own */
+MiniFilmFrame * MiniIOSurfaceFilm(MiniIOSurface * surface);
+/* FRAME is wanted for another picture: a surface that has it gets a copy in its own pixels, and lets go of it. Whether one had. */
+bool            MiniFilmFrameTakeBack(MiniFilmFrame * frame);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /*

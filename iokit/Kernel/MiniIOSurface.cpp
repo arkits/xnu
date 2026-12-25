@@ -368,11 +368,98 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 	memory->release();
 }
 
+/* ---- Films' pictures that a surface stands for (MiniIOSurface.h) ---- */
+
+OSDefineMetaClassAndAbstractStructors(MiniFilmFrame, OSObject);
+
+static IOLock * gFilmLock;              /* every surface's film, and every frame's surface; taken after gSurfaceLock if both are */
+static uint32_t gFilmCopies;            /* pictures that were wanted in a surface's own pixels after all */
+
+/* With gFilmLock: the picture into S's own pixels */
+static void
+surfaceFillFromFilm(MiniIOSurface * s)
+{
+	MiniFilmFrame * frame = s->film;
+
+	frame->copyTo(s);
+	s->film = NULL;
+	frame->of = NULL;
+	frame->release();
+	gFilmCopies++;
+}
+
+static void
+surfaceOwnPixels(MiniIOSurface * s)
+{
+	if (s->film != NULL) {
+		IOLockLock(gFilmLock);
+		if (s->film != NULL) {
+			surfaceFillFromFilm(s);
+		}
+		IOLockUnlock(gFilmLock);
+	}
+}
+
+void
+MiniIOSurfaceSetFilm(MiniIOSurface * surface, MiniFilmFrame * frame)
+{
+	MiniFilmFrame * old;
+
+	frame->retain();
+	IOLockLock(gFilmLock);
+	if (frame->of != NULL && frame->of != surface) {
+		surfaceFillFromFilm(frame->of);         /* (one surface to a frame) */
+	}
+	old = surface->film;
+	if (old != NULL) {
+		old->of = NULL;
+	}
+	surface->film = frame;
+	frame->of = surface;
+	OSIncrementAtomic((volatile SInt32 *) &surface->shared()->seed);
+	IOLockUnlock(gFilmLock);
+	OSSafeReleaseNULL(old);
+}
+
+MiniFilmFrame *
+MiniIOSurfaceFilm(MiniIOSurface * surface)
+{
+	MiniFilmFrame * frame;
+
+	IOLockLock(gFilmLock);
+	frame = surface->film;
+	if (frame != NULL) {
+		frame->retain();
+	}
+	IOLockUnlock(gFilmLock);
+	return frame;
+}
+
+bool
+MiniFilmFrameTakeBack(MiniFilmFrame * frame)
+{
+	bool had;
+
+	IOLockLock(gFilmLock);
+	had = frame->of != NULL;
+	if (had) {
+		surfaceFillFromFilm(frame->of);
+	}
+	IOLockUnlock(gFilmLock);
+	return had;
+}
+
 void
 MiniIOSurface::free(void)
 {
 	uint64_t began = mach_absolute_time();
 
+	if (film != NULL) {
+		IOLockLock(gFilmLock);
+		film->of = NULL;
+		IOLockUnlock(gFilmLock);
+		OSSafeReleaseNULL(film);
+	}
 	if (traced && kpixels != NULL) {
 		uint32_t nonzero = 0, middle = 0;
 
@@ -1294,6 +1381,7 @@ MiniIOSurfaceStart(IOService * provider)
 	gSurfaceLock = IOLockAlloc();
 	gSurfaceKeptLock = IOLockAlloc();
 	gEventLock = IOLockAlloc();
+	gFilmLock = IOLockAlloc();
 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
 		gSurfaceTraceOf[0] = 0;
 	}
@@ -3074,6 +3162,7 @@ void
 MiniIOSurfaceSyncForCPU(MiniIOSurface * surface)
 {
 	surfaceSyncWithGPU(surface);
+	surfaceOwnPixels(surface);
 }
 
 IOReturn
@@ -3081,7 +3170,7 @@ IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, vo
 {
 	const uint32_t sid = (uint32_t) (uintptr_t) p1, options = (uint32_t) (uintptr_t) p2;
 
-	if (!(options & kSurfaceLockAvoidSync)) {
+	{
 		struct minisurf_client_ref * ref;
 		MiniIOSurface * s = NULL;
 
@@ -3093,7 +3182,10 @@ IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, vo
 		}
 		IOLockUnlock(gSurfaceLock);
 		if (s != NULL) {
-			surfaceSyncWithGPU(s);
+			if (!(options & kSurfaceLockAvoidSync)) {
+				surfaceSyncWithGPU(s);
+			}
+			surfaceOwnPixels(s);
 			s->release();
 		}
 	}

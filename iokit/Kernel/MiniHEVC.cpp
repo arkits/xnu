@@ -8,15 +8,19 @@
  * more, and begins again. The plug-in makes the list; here it is copied, with every register and address in it checked
  * (BCM2711HEVC.h, which the Mac's tests share), and all memory the decoder touches is the kernel's.
  *
- *   frames   pixels in columns 128 bytes wide, in one piece each, mapped by the program to read. Cached, as programs read
- *            them all; what the caches have of a frame is forgotten when the decoder has written it
+ *   frames   pixels in columns 128 bytes wide, in one piece each. A program may map them to read (the plug-in's self-test
+ *            does). What it wants to show it makes an IOSurface's contents (kHEVCShow): the surface then stands for the frame
+ *            (MiniIOSurface.h: MiniFilmFrame), and if it goes to the screen, the display controller reads the decoder's own
+ *            memory. When the frame's number comes up for another picture and somebody still has it, the picture gets other
+ *            memory; with none left, the surface gets its copy after all. The display reaches the first gigabyte alone, where
+ *            nothing of that size is free once tvOS runs, so memory for them is put aside at the start (film_mb=N)
  *   a connection has memory for one size of picture. One decoder is there for all of them, a picture at a time
  *
  * The hardware is not touched before a program first asks for it (kHEVCConfigure): its clock on, its registers looked at,
  * each step told on the console first, so that a step that stops the machine is the last line. If it does not answer, all
  * later calls say so at once, and films are decoded by the processor.
  *
- * boot-arg hevc=0: no service. hevc_break=1: every tenth picture reported as failed; 2: no interrupts; 4: the caches left alone (for tests).
+ * boot-arg hevc=0: no service. hevc_copy=1: every picture copied to its surface at once. hevc_break=1: every tenth picture reported as failed; 2: no interrupts; 4: the caches left alone (for tests).
  * QEMU has the decoder with patches/qemu-pi4-hevc.patch and tools/hevc's model.
  */
 
@@ -27,6 +31,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -35,7 +40,9 @@
 #include <pexpert/arm64/board_config.h>
 #include <sys/param.h>
 #include "MiniDrivers.h"
+#include "MiniIOSurface.h"
 #include "BCM2711HEVC.h"
+#include "BCM2711Columns.h"
 
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
 
@@ -75,10 +82,11 @@ enum {
 
 /* Memory in one piece that the decoder reaches */
 struct HEVCMemory {
-	IOBufferMemoryDescriptor * memory;
+	IOMemoryDescriptor * memory;
 	uint8_t * at;
 	uint64_t physical;
 	size_t size;
+	bool aside;                     /* of the memory put aside at the start */
 };
 
 static IOLock * gLock;                  /* the decoder, and everything here */
@@ -95,6 +103,9 @@ static struct {
 	uint64_t pictures, failed, interrupts, polled, us[2], most[2], bytes, commands, since;
 	unsigned grown;
 } gStat;
+static struct {                         /* of the pictures shown (under gFramesLock) */
+	uint32_t shown, copied, again, back, ns, most;
+} gShown;
 
 static inline uint32_t
 rd(uint32_t offset)
@@ -117,17 +128,88 @@ microseconds(void)
 	return ns / NSEC_PER_USEC;
 }
 
+/* ---- The memory put aside ---- */
+
+enum { kMostFrames = 96 };
+
+static IOLock * gFramesLock;
+static struct {
+	IOBufferMemoryDescriptor * memory;
+	uint64_t physical;
+	size_t size;
+	struct { size_t at, end; } taken[kMostFrames];  /* in order; END 0 after the last */
+} gAside;
+
+/* With gFramesLock. The first place that is large enough, or false */
+static bool
+asideTake(size_t size, size_t * where)
+{
+	size_t at = 0;
+	unsigned i;
+
+	for (i = 0; i < kMostFrames && gAside.taken[i].end != 0 && gAside.taken[i].at - at < size; i++) {
+		at = gAside.taken[i].end;
+	}
+	if (i == kMostFrames || gAside.taken[kMostFrames - 1].end != 0 || at + size > gAside.size) {
+		return false;
+	}
+	memmove(&gAside.taken[i + 1], &gAside.taken[i], (kMostFrames - 1 - i) * sizeof(gAside.taken[0]));
+	gAside.taken[i].at = at;
+	gAside.taken[i].end = at + size;
+	*where = at;
+	return true;
+}
+
+static void
+asideGive(size_t where)
+{
+	for (unsigned i = 0; i < kMostFrames; i++) {
+		if (gAside.taken[i].end != 0 && gAside.taken[i].at == where) {
+			memmove(&gAside.taken[i], &gAside.taken[i + 1], (kMostFrames - 1 - i) * sizeof(gAside.taken[0]));
+			gAside.taken[kMostFrames - 1].at = gAside.taken[kMostFrames - 1].end = 0;
+			return;
+		}
+	}
+}
+
+static void memoryFree(HEVCMemory * m);
+
+/*
+ * What was put aside is used first: looking for a large piece while tvOS runs takes long, and the kernel
+ * holds its memory's lock meanwhile.
+ */
 static bool
 memoryNew(HEVCMemory * m, size_t size)
 {
+	size_t where;
+
+	bzero(m, sizeof(*m));
 	size = round_page(size);
-	m->memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
-	    size, 0x00000000fffff000ULL);
-	if (m->memory == NULL) {
-		bzero(m, sizeof(*m));
+	if (size >= (1 << 20)) {
+		IOLockLock(gFramesLock);
+		m->aside = asideTake(size, &where);
+		IOLockUnlock(gFramesLock);
+		if (m->aside) {
+			m->at = (uint8_t *) gAside.memory->getBytesNoCopy() + where;
+			m->physical = gAside.physical + where;
+			m->size = size;
+			m->memory = IOSubMemoryDescriptor::withSubRange(gAside.memory, where, size, kIODirectionInOut);
+			if (m->memory == NULL) {
+				memoryFree(m);
+				return false;
+			}
+			bzero(m->at, size);
+			FlushPoC_DcacheRegion((vm_offset_t) m->at, size);
+			return true;
+		}
+	}
+	IOBufferMemoryDescriptor * const memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
+	    kIOMemoryPhysicallyContiguous, size, 0x00000000fffff000ULL);
+	if (memory == NULL) {
 		return false;
 	}
-	m->at = (uint8_t *) m->memory->getBytesNoCopy();
+	m->memory = memory;
+	m->at = (uint8_t *) memory->getBytesNoCopy();
 	m->physical = m->memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
 	m->size = size;
 	bzero(m->at, size);
@@ -139,7 +221,132 @@ static void
 memoryFree(HEVCMemory * m)
 {
 	OSSafeReleaseNULL(m->memory);
+	if (m->aside) {
+		IOLockLock(gFramesLock);
+		asideGive((size_t) (m->physical - gAside.physical));
+		IOLockUnlock(gFramesLock);
+	}
 	bzero(m, sizeof(*m));
+}
+
+/* ---- Frames ---- */
+
+static uint32_t gFrames, gFramesMost;   /* alive now, ever */
+static uint32_t gCopy;
+
+static void
+asideStart(void)
+{
+	uint32_t mb = sane_size >= (5ULL << 29) ? 224 : sane_size >= (3ULL << 29) ? 64 : 0;  /* (a Pi of 4 GB or more; of 2 GB) */
+
+	(void) PE_parse_boot_argn("film_mb", &mb, sizeof(mb));
+	for (; mb >= 16 && gAside.memory == NULL; mb = mb / 4 * 3) {
+		gAside.memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+		    (vm_size_t) mb << 20, 0x3ffff000ULL);
+		if (gAside.memory != NULL) {
+			gAside.physical = gAside.memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+			gAside.size = (size_t) mb << 20;
+		}
+	}
+	hakios_tl("hevc: %zu MB put aside for films' pictures, at %#llx\n", gAside.size >> 20, gAside.physical);
+}
+
+class HEVCFrame : public MiniFilmFrame
+{
+	OSDeclareDefaultStructors(HEVCFrame);
+
+	size_t fAside;                  /* where in the memory put aside */
+	bool fIsAside;
+
+public:
+	IOMemoryDescriptor * memory;
+	uint8_t * at;
+	uint32_t wide, high;            /* all of the picture, of which WIDTH and HEIGHT are shown */
+	bool stale;                     /* the decoder has written it since the caches last forgot what they had of it */
+
+	virtual void free(void) APPLE_KEXT_OVERRIDE;
+	virtual void copyTo(MiniIOSurface * surface) APPLE_KEXT_OVERRIDE;
+	void forget(void);
+	static HEVCFrame * make(const struct hevc_layout * l, bool only);
+};
+
+OSDefineMetaClassAndStructors(HEVCFrame, MiniFilmFrame);
+
+/* A frame for pictures of L. ONLY: out of the memory put aside, or none */
+HEVCFrame *
+HEVCFrame::make(const struct hevc_layout * l, bool only)
+{
+	HEVCFrame * f = OSTypeAlloc(HEVCFrame);
+	const size_t size = round_page(l->frame);
+
+	if (f == NULL || !f->init()) {
+		OSSafeReleaseNULL(f);
+		return NULL;
+	}
+	IOLockLock(gFramesLock);
+	f->fIsAside = asideTake(size, &f->fAside);
+	gFrames++;
+	gFramesMost = MAX(gFramesMost, gFrames);
+	IOLockUnlock(gFramesLock);
+	if (f->fIsAside) {
+		f->memory = IOSubMemoryDescriptor::withSubRange(gAside.memory, f->fAside, size, kIODirectionInOut);
+		f->at = (uint8_t *) gAside.memory->getBytesNoCopy() + f->fAside;
+		f->physical = gAside.physical + f->fAside;
+	} else if (!only) {
+		HEVCMemory m;
+
+		if (memoryNew(&m, size)) {
+			f->memory = m.memory;
+			f->at = m.at;
+			f->physical = m.physical;
+			f->fIsAside = m.aside;
+			f->fAside = m.aside ? (size_t) (m.physical - gAside.physical) : 0;
+		}
+	}
+	if (f->memory == NULL) {
+		f->release();
+		return NULL;
+	}
+	f->bytes = l->frame;
+	f->bits = l->bits;
+	f->rows = l->rows;
+	f->column = l->column;
+	f->width = f->wide = l->width;
+	f->height = f->high = l->height;
+	return f;
+}
+
+void
+HEVCFrame::free(void)
+{
+	OSSafeReleaseNULL(memory);
+	IOLockLock(gFramesLock);
+	if (fIsAside) {
+		asideGive(fAside);
+	}
+	gFrames--;
+	IOLockUnlock(gFramesLock);
+	MiniFilmFrame::free();
+}
+
+/* What the caches have of it is from before the decoder wrote it (nothing written: it is only read) */
+void
+HEVCFrame::forget(void)
+{
+	if (stale && !(gBreak & 4)) {
+		FlushPoC_DcacheRegion((vm_offset_t) at, bytes);
+	}
+	stale = false;
+}
+
+void
+HEVCFrame::copyTo(MiniIOSurface * s)
+{
+	const struct minisurf_plane * const y = &s->planes[0], * const uv = &s->planes[1];
+
+	forget();
+	columns_copy(s->pixels() + y->offset, y->bytesPerRow, at + top * 128, column, bits, left, width, height);
+	columns_copy(s->pixels() + uv->offset, uv->bytesPerRow, at + (rows + top / 2) * 128, column, bits, left, width, height / 2);
 }
 
 /* ---- The hardware ---- */
@@ -325,13 +532,16 @@ class MiniHEVCUserClient : public IOUserClient
 	OSDeclareDefaultStructors(MiniHEVCUserClient);
 
 	struct hevc_layout fLayout;
-	HEVCMemory fFrames[HEVC_MOST_FRAMES], fMotion[HEVC_MOST_FRAMES], fStream, fWanted, fList;
+	HEVCFrame * fFrames[HEVC_MOST_FRAMES];  /* (which one a number stands for: under gFramesLock too) */
+	HEVCMemory fMotion[HEVC_MOST_FRAMES], fStream, fWanted, fList;
 	uint32_t fCount, fRoom;         /* frames; commands */
-	bool fConfigured, fClosed;
+	bool fConfigured, fClosed, fMapped;     /* (mapped: the program reads frames itself) */
 	char fName[32];
 
 	IOReturn configure(struct tvpi_hevc_configure * c);
 	IOReturn decode(struct tvpi_hevc_decode * d);
+	IOReturn show(struct tvpi_hevc_show * s);
+	HEVCFrame * frameForPicture(uint32_t number);
 	IOReturn run(const struct hevc_run * r, struct tvpi_hevc_decode * d);
 	void drop(void);
 
@@ -358,7 +568,11 @@ void
 MiniHEVCUserClient::drop(void)
 {
 	for (unsigned i = 0; i < HEVC_MOST_FRAMES; i++) {
-		memoryFree(&fFrames[i]);
+		IOLockLock(gFramesLock);
+		HEVCFrame * f = fFrames[i];
+		fFrames[i] = NULL;
+		IOLockUnlock(gFramesLock);
+		OSSafeReleaseNULL(f);              /* (a surface or the screen may have it still) */
 		memoryFree(&fMotion[i]);
 	}
 	memoryFree(&fStream);
@@ -407,7 +621,16 @@ MiniHEVCUserClient::configure(struct tvpi_hevc_configure * c)
 		ok = memoryNew(&gCoefficients, coefficients);
 	}
 	for (unsigned i = 0; ok && i < fCount; i++) {
-		ok = memoryNew(&fFrames[i], fLayout.frame) && memoryNew(&fMotion[i], fLayout.motion);
+		HEVCFrame * const f = HEVCFrame::make(&fLayout, false);
+
+		if (f != NULL) {                /* (nothing of another film to be read in it) */
+			bzero(f->at, fLayout.frame);
+			FlushPoC_DcacheRegion((vm_offset_t) f->at, fLayout.frame);
+		}
+		IOLockLock(gFramesLock);
+		fFrames[i] = f;
+		IOLockUnlock(gFramesLock);
+		ok = f != NULL && memoryNew(&fMotion[i], fLayout.motion);
 	}
 	c->rows = fLayout.rows;
 	c->column = fLayout.column;
@@ -485,6 +708,88 @@ MiniHEVCUserClient::run(const struct hevc_run * job, struct tvpi_hevc_decode * d
 	return kIOReturnSuccess;
 }
 
+/*
+ * With gLock: the frame that number NUMBER stands for, for a new picture. If a surface or the screen has the old one, it is
+ * another from here on: whoever has the old one keeps it.
+ */
+HEVCFrame *
+MiniHEVCUserClient::frameForPicture(uint32_t number)
+{
+	HEVCFrame * const old = fFrames[number];
+
+	if (old->getRetainCount() == 1) {
+		return old;
+	}
+	HEVCFrame * const f = HEVCFrame::make(&fLayout, true);
+	if (f != NULL) {
+		IOLockLock(gFramesLock);
+		fFrames[number] = f;
+		gShown.again++;
+		IOLockUnlock(gFramesLock);
+		old->release();
+		return f;
+	}
+	/* no memory left: a surface is given its copy, and the screen has shown it some refreshes from now */
+	const bool had = MiniFilmFrameTakeBack(old);
+	for (unsigned i = 0; i < 50 && old->getRetainCount() != 1; i++) {
+		IOSleep(1);
+	}
+	IOLockLock(gFramesLock);
+	gShown.back += had;
+	IOLockUnlock(gFramesLock);
+	return old;
+}
+
+IOReturn
+MiniHEVCUserClient::show(struct tvpi_hevc_show * s)
+{
+	const uint64_t from = mach_absolute_time();
+	IOReturn ret = kIOReturnBadArgument;
+	uint64_t ns;
+
+	IOLockLock(gFramesLock);
+	HEVCFrame * f = s->frame < HEVC_MOST_FRAMES ? fFrames[s->frame] : NULL;
+	if (f != NULL) {
+		f->retain();
+	}
+	IOLockUnlock(gFramesLock);
+	MiniIOSurface * const to = f != NULL ? MiniIOSurfaceCopy(s->surface) : NULL;
+
+	if (to != NULL && to->client == NULL && to->info.planeCount == 2 && s->width >= 2 && s->height >= 2 && !(s->left & 1) && !(s->top & 1) &&
+	    s->width <= f->wide && s->left <= f->wide - s->width && s->height <= f->high && s->top <= f->high - s->height) {
+		const struct minisurf_plane * const y = &to->planes[0], * const uv = &to->planes[1];
+		const uint32_t format = to->info.pixelFormat, row = ((s->width + 1) & ~1u) * (f->bits == 8 ? 1 : 2);
+		const bool fits = f->bits == 8 ? format == '420v' || format == '420f' : format == 'x420' || format == 'xf20';
+
+		if (fits && y->width >= s->width && y->height >= s->height && y->bytesPerRow >= row && uv->bytesPerRow >= row &&
+		    uv->height >= s->height / 2 && to->holds(y->offset + (uint64_t) (s->height - 1) * y->bytesPerRow, row) &&
+		    to->holds(uv->offset + (uint64_t) (s->height / 2 - 1) * uv->bytesPerRow, row)) {
+			f->left = s->left;
+			f->top = s->top;
+			f->width = s->width;
+			f->height = s->height;
+			MiniIOSurfaceSetFilm(to, f);
+			s->copied = gCopy != 0;
+			if (gCopy) {
+				MiniIOSurfaceSyncForCPU(to);
+			}
+			ret = kIOReturnSuccess;
+		}
+	}
+	if (to != NULL) {
+		MiniIOSurfaceDrop(to);
+	}
+	OSSafeReleaseNULL(f);
+	absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
+	IOLockLock(gFramesLock);
+	gShown.shown++;
+	gShown.copied += s->copied;
+	gShown.ns += (uint32_t) ns;
+	gShown.most = MAX(gShown.most, (uint32_t) ns);
+	IOLockUnlock(gFramesLock);
+	return ret;
+}
+
 IOReturn
 MiniHEVCUserClient::decode(struct tvpi_hevc_decode * d)
 {
@@ -503,14 +808,16 @@ MiniHEVCUserClient::decode(struct tvpi_hevc_decode * d)
 		hakios_tl("hevc: %s: command %u is not one a program may give\n", fName, where);
 		return kIOReturnNotPermitted;
 	}
+	HEVCFrame * const frame = frameForPicture(d->frame);
+
 	r.commands = fList.physical;
 	r.count = d->commands;
 	r.stream = fStream.physical;
 	r.motion = d->motion ? fMotion[d->frame].physical : 0;
 	r.collocated = d->collocated != HEVC_NONE ? fMotion[d->collocated].physical : 0;
-	r.frame = fFrames[d->frame].physical;
+	r.frame = frame->physical;
 	for (unsigned i = 0; i < 16; i++) {
-		r.references[i] = fFrames[d->references[i]].physical;
+		r.references[i] = fFrames[d->references[i]]->physical;
 	}
 	r.config = d->config;
 	r.poc = d->poc;
@@ -520,9 +827,9 @@ MiniHEVCUserClient::decode(struct tvpi_hevc_decode * d)
 		FlushPoC_DcacheRegion((vm_offset_t) fStream.at, d->stream);
 	}
 	ret = run(&r, d);
-	/* what the caches have of the frame is from before (they hold nothing written: programs only read it) */
-	if (!(gBreak & 4)) {
-		FlushPoC_DcacheRegion((vm_offset_t) fFrames[d->frame].at, fLayout.frame);
+	frame->stale = true;
+	if (fMapped) {
+		frame->forget();
 	}
 	if ((gBreak & 1) && gStat.pictures % 10 == 9) {
 		ret = kIOReturnIOError;
@@ -545,6 +852,14 @@ MiniHEVCUserClient::decode(struct tvpi_hevc_decode * d)
 		hakios_tl("hevc: %llu pictures in %llu ms (%llu failed): phase 1 %llu us, at most %llu; phase 2 %llu us, at most %llu; %llu KB and %llu "
 		    "commands each; %llu interrupts, %llu lost\n", n, (now - gStat.since) / 1000, gStat.failed, gStat.us[0] / n, gStat.most[0],
 		    gStat.us[1] / n, gStat.most[1], gStat.bytes / n >> 10, gStat.commands / n, gStat.interrupts, gStat.polled);
+		IOLockLock(gFramesLock);
+		if (gShown.shown != 0) {
+			hakios_tl("hevc: %u pictures given to surfaces, %u us each, %u at most, %u copied at once; other memory taken %u times, a copy "
+			    "made to get it back %u times; %u frames now, %u at most\n", gShown.shown, gShown.ns / 1000 / gShown.shown,
+			    gShown.most / 1000, gShown.copied, gShown.again, gShown.back, gFrames, gFramesMost);
+			bzero(&gShown, sizeof(gShown));
+		}
+		IOLockUnlock(gFramesLock);
 		bzero(&gStat, sizeof(gStat));
 		gStat.since = now;
 	}
@@ -554,11 +869,12 @@ MiniHEVCUserClient::decode(struct tvpi_hevc_decode * d)
 IOReturn
 MiniHEVCUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IOMemoryDescriptor ** memory)
 {
-	IOBufferMemoryDescriptor * m = NULL;
+	IOMemoryDescriptor * m = NULL;
 
 	IOLockLock(gLock);
 	if (fConfigured && !fClosed) {
-		m = type < fCount ? fFrames[type].memory : type == kHEVCStream ? fStream.memory : type == kHEVCCommands ? fWanted.memory : NULL;
+		fMapped |= type < fCount;
+		m = type < fCount ? fFrames[type]->memory : type == kHEVCStream ? fStream.memory : type == kHEVCCommands ? fWanted.memory : NULL;
 	}
 	if (m != NULL) {
 		m->retain();
@@ -579,22 +895,31 @@ MiniHEVCUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments 
 		struct tvpi_hevc_about about;
 		struct tvpi_hevc_configure configure;
 		struct tvpi_hevc_decode decode;
+		struct tvpi_hevc_show show;
 	} r;
-	const size_t size = selector == kHEVCAbout ? sizeof(r.about) : selector == kHEVCConfigure ? sizeof(r.configure) : sizeof(r.decode);
+	const size_t size = selector == kHEVCAbout ? sizeof(r.about) : selector == kHEVCConfigure ? sizeof(r.configure) :
+	    selector == kHEVCShow ? sizeof(r.show) : sizeof(r.decode);
 	IOReturn ret;
 
-	if (selector > kHEVCDecode) {
+	if (selector > kHEVCShow) {
 		return kIOReturnUnsupported;
 	}
 	if (args->structureInput == NULL || args->structureInputSize != size || args->structureOutput == NULL || args->structureOutputSize < size) {
 		return kIOReturnBadArgument;
 	}
 	bcopy(args->structureInput, &r, size);
+	if (selector == kHEVCShow) {            /* (not behind the picture that is being decoded) */
+		r.show.copied = 0;
+		ret = show(&r.show);
+		bcopy(&r, args->structureOutput, size);
+		args->structureOutputSize = (uint32_t) size;
+		return ret;
+	}
 	IOLockLock(gLock);
 	if (fClosed) {
 		ret = kIOReturnNotOpen;
 	} else if (selector == kHEVCAbout) {
-		r.about.version = 1;
+		r.about.version = 2;
 		r.about.hz = gHz;
 		ret = gTried && !gWorks ? kIOReturnNotReady : kIOReturnSuccess;
 	} else {
@@ -639,11 +964,15 @@ MiniHEVCStart(void)
 		return;
 	}
 	(void) PE_parse_boot_argn("hevc_break", &gBreak, sizeof(gBreak));
+	(void) PE_parse_boot_argn("hevc_copy", &gCopy, sizeof(gCopy));
 	gLock = IOLockAlloc();
+	gFramesLock = IOLockAlloc();
 	gLine = IOSimpleLockAlloc();
 	MiniHEVC * service = OSTypeAlloc(MiniHEVC);
-	if (gLock == NULL || gLine == NULL || service == NULL || provider == NULL || !service->init() || !service->attach(provider) || !service->start(provider)) {
+	if (gLock == NULL || gFramesLock == NULL || gLine == NULL || service == NULL || provider == NULL || !service->init() || !service->attach(provider) || !service->start(provider)) {
 		hakios_tl("hevc: cannot create the service\n");
+	} else if (!gCopy) {
+		asideStart();
 	}
 	OSSafeReleaseNULL(service);
 }

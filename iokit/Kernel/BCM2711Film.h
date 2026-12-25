@@ -16,15 +16,17 @@
 /* A film's frame in memory the HVS reaches, and where on the screen it goes */
 struct hvs_film {
 	bool            ten;            /* 10 bits, in columns (below); else 8 bits, rows of luma and rows of Cb Cr pairs */
+	bool            columns;        /* ...or 8 bits in columns too, of 128 pixels: as the Pi 4's decoder leaves them */
 	uint32_t        luma, chroma;   /* bus addresses */
-	uint32_t        pitch;          /* 8 bits: bytes a row; 10 bits: rows a column is high */
+	uint32_t        pitch;          /* in rows: bytes a row; in columns: rows a column is high, luma's and chroma's */
 	uint32_t        width, height;  /* of the picture, in luma's pixels: even */
 	uint32_t        x, y, w, h;     /* on the screen */
 	unsigned        matrix;         /* 0: BT.601, 1: BT.709, 2: BT.2020 */
 	bool            full;           /* full range, not 16 to 235 */
 };
 
-#define HVS_LIST_WORDS          64              /* room for the longest list made here (2 planes and the end: 28 + 8 + 1, or so) */
+#define HVS_LIST_WORDS          64              /* room for the longest list made here (2 planes and the end: 30 + 17 + 1, or so) */
+#define HVS_LINE_WORDS          61440           /* of the scaler's line memory */
 #define HVS_KERNEL_WORDS        11
 #define HVS_CONTEXT             0xc0c0c0c0u     /* a word the HVS writes itself: until it has, it reads as this */
 #define HVS_END                 0x80000000u
@@ -158,34 +160,80 @@ hvs_film_plane(uint32_t * out, const struct hvs_film * f, uint32_t kernel, uint3
 			out[n++] = kernel;
 		}
 	}
-	out[0] = 1u << 30 /* a plane */ | n << 24 | (f->ten ? 2u << 20 /* columns of 128 bytes */ : 0) |
+	out[0] = 1u << 30 /* a plane */ | n << 24 | (f->ten || f->columns ? 2u << 20 /* columns of 128 bytes */ : 0) |
 	    (lx == HVS_SCALE_NONE && ly == HVS_SCALE_NONE ? 1u << 15 : 0) | 3u << 11 | hvs_scaling_field(lx, ly) << 8 |
-	    hvs_scaling_field(cx, cy) << 5 | (f->ten ? 17u : 9u);
+	    hvs_scaling_field(cx, cy) << 5 | (f->ten ? 17u : f->columns ? 12u : 9u);
 	return n;
 }
 
-/* The words of the scaler's line memory the plane needs (of 15360: 60 KB of 4 pixels) */
+/* The words of the scaler's line memory (HVS_LINE_WORDS of them, each four pixels) that a plane ACROSS pixels wide takes */
 static inline uint32_t
-hvs_film_lines(const struct hvs_film * f)
+hvs_lines_of(uint32_t across)
 {
-	const uint32_t across = hvs_scaling_of(f->width, f->w) == HVS_SCALE_AREA ? f->w : f->width;
-
 	return ((across * 16 + 127) & ~127u) / 4;
 }
 
-/* The window server's frame (B G R A in memory, colours multiplied by their alpha), unscaled, over what is under it. */
-static inline unsigned
-hvs_frame_plane(uint32_t * out, uint32_t address, uint32_t pitch, uint32_t width, uint32_t height)
+static inline uint32_t
+hvs_film_lines(const struct hvs_film * f)
 {
-	out[0] = 1u << 30 | 8u << 24 | 1u << 15 | 2u << 13 | 3u << 11 | 7u;
-	out[1] = 0;
-	out[2] = 1u << 29 /* premultiplied, by each pixel's alpha */ | 0xfffu << 4;
-	out[3] = height << 16 | width;
-	out[4] = HVS_CONTEXT;
-	out[5] = address;
-	out[6] = HVS_CONTEXT;
-	out[7] = pitch;
-	return 8;
+	return hvs_lines_of(hvs_scaling_of(f->width, f->w) == HVS_SCALE_AREA ? f->w : f->width);
+}
+
+/* Where on the screen the window server's frame goes, whole */
+struct hvs_place {
+	uint32_t        x, y, w, h;
+};
+
+/*
+ * The window server's frame (B G R A in memory, colours multiplied by their alpha), over what is under it; made larger by
+ * the filter if its place is (a frame of 1080p on a screen of 4K). KERNEL, LINES: as the film's.
+ */
+static inline unsigned
+hvs_frame_plane(uint32_t * out, uint32_t address, uint32_t pitch, uint32_t width, uint32_t height, const struct hvs_place * p,
+    uint32_t kernel, uint32_t lines)
+{
+	enum hvs_scaling x = hvs_scaling_of(width, p->w), y = hvs_scaling_of(height, p->h);
+	const bool scaled = x != HVS_SCALE_NONE || y != HVS_SCALE_NONE;
+	unsigned n = 1;
+
+	out[n++] = p->y << 16 | p->x;
+	out[n++] = 1u << 29 /* premultiplied, by each pixel's alpha */ | 0xfffu << 4;
+	if (scaled) {
+		out[n++] = p->h << 16 | p->w;
+	}
+	out[n++] = height << 16 | width;
+	out[n++] = HVS_CONTEXT;
+	out[n++] = address;
+	out[n++] = HVS_CONTEXT;
+	out[n++] = pitch;
+	if (scaled) {
+		if (y != HVS_SCALE_NONE) {
+			out[n++] = lines;
+		}
+		n += hvs_scaling_words(out + n, width << 16, p->w, x, height << 16, p->h, y, false);
+		if (x == HVS_SCALE_FILTER || y == HVS_SCALE_FILTER) {
+			for (unsigned i = 0; i < 4; i++) {
+				out[n++] = kernel;
+			}
+		}
+	}
+	/* (a plane of one part names its scaling for both of the scaler's channels) */
+	out[0] = 1u << 30 | n << 24 | (scaled ? hvs_scaling_field(x, y) << 8 | hvs_scaling_field(x, y) << 5 : 1u << 15) | 2u << 13 | 3u << 11 | 7u;
+	return n;
+}
+
+/* A film's place on a screen of which PANEL pixels, those the window server knows, are shown at P */
+static inline void
+hvs_film_place(struct hvs_film * f, uint32_t panelWidth, uint32_t panelHeight, const struct hvs_place * p)
+{
+	const uint32_t right = (f->x + f->w) * p->w / panelWidth, bottom = (f->y + f->h) * p->h / panelHeight;
+
+	f->x = f->x * p->w / panelWidth;
+	f->y = f->y * p->h / panelHeight;
+	f->w = right - f->x;
+	f->h = bottom - f->y;
+	f->x += p->x;
+	f->y += p->y;
 }
 
 /* A row of N 8-bit samples (pairs of Cb and Cr count two) */

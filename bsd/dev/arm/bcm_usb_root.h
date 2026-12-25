@@ -28,7 +28,7 @@ static struct {
 	uint32_t output[UX_PAGE / 4];
 	struct ux_trb event[UX_TRBS];
 	struct ux_ring cmd, control, rx, tx;
-	uint32_t mail[32] __attribute__((aligned(16)));
+	uint32_t mail[48] __attribute__((aligned(64)));
 	uint8_t cbw[64], csw[64], desc[1024];
 	/* bcm_usb_kbd.h: a hub's and a keyboard's device contexts and rings, and the report buffer. */
 	uint32_t kout[2][UX_PAGE / 4] __attribute__((aligned(UX_PAGE)));

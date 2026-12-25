@@ -44,6 +44,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 #if defined(ARM64_BOARD_CONFIG_BCM2711)
 #include "BCM2711Film.h"
+#include "BCM2711Screen.h"
 #endif
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
@@ -515,6 +516,7 @@ swapWord(const uint8_t * swap, unsigned offset)
 struct RowJob;
 #if !defined(ARM64_BOARD_CONFIG_BCM2711)
 struct hvs_film { uint32_t none; };
+struct hvs_place { uint32_t none; };
 #endif
 
 class IOMobileFramebuffer : public IOService
@@ -632,6 +634,9 @@ public:
 	 * framebuffer and that plane's first word), the address last written into the plane, and since when */
 	volatile uint32_t * fHvs;
 	uint32_t        fHvsChannel, fHvsList, fHvsPlane, fHvsCtl0, fHvsShown;
+	uint32_t        fHvsAddress;            /* the word of that address: the plane has more before it if it is scaled */
+	uint32_t        fScreenWidth, fScreenHeight;    /* what goes to the TV: the panel's size, or 4K */
+	struct hvs_place fPlace;                /* where on it the panel's pixels are */
 	uint64_t        fHvsSince;
 	bool            fHvsOK, fHvsTakenSeen;
 	uint32_t        fStatHvsFlips, fStatHvsTaken, fStatHvsTakenMostUs, fStatHvsSame, fStatHvsWaits;
@@ -641,8 +646,12 @@ public:
 	uint8_t *       fFilmVirt[FILM_BUFFERS];
 	uint64_t        fFilmPhys[FILM_BUFFERS];
 	size_t          fFilmBytes;
+	uint32_t        fFilmColumns, fFilmRows;        /* the largest picture they hold */
 	unsigned        fFilmBuffer, fFilmSlot;
 	uint32_t        fFilmSid, fFilmSeed, fFilmContext;
+	MiniFilmFrame * fFilmHeld[3];           /* the decoder's own memory that each of our lists shows, or NULL */
+	bool            fFilmHalve;             /* a picture larger than the screen came too late to it: halved from then on */
+	uint32_t        fStatFilmDirect, fStatFilmLarge;
 	int32_t         fFilmCrop[4];
 	struct hvs_film fFilm;
 	bool            fFilmOK, fFilmOn, fFilmPending;
@@ -720,7 +729,9 @@ public:
 	bool filmOf(const uint8_t * swap, MiniIOSurface ** surfaces, struct hvs_film * film, MiniIOSurface ** video, int32_t * crop,
 	    MiniIOSurface ** frame, uint64_t * address);
 	bool filmCopy(struct hvs_film * film, MiniIOSurface * video, const int32_t * crop);
-	bool filmShow(const struct hvs_film * film, MiniIOSurface * frame, uint64_t address);
+	bool filmDirect(struct hvs_film * film, MiniIOSurface * video, const int32_t * crop, MiniFilmFrame ** picture);
+	bool filmShow(const struct hvs_film * film, MiniIOSurface * frame, uint64_t address, MiniFilmFrame * picture);
+	void filmLetGo(void);
 #endif
 	bool flipPending(void) const { return fPending != FLIP_NONE || fPendingSurface != NULL || fFilmPending; }
 	void flipSettled(MiniIOSurface ** drop);
@@ -1330,6 +1341,39 @@ hvsTell(uint64_t framebuffer)
 	}
 }
 
+/* The TV's own description, which the firmware has read from it: told on the console, with what config.txt could make of it */
+static void
+screenTell(void)
+{
+	struct screen_about a = {};
+	int more = 0;
+
+	for (int block = 0; block <= more && block < 4; block++) {
+		uint32_t mail[40] = { sizeof(mail), 0, 0x00030020, 136, 0, (uint32_t) block };
+		const uint8_t * const bytes = (const uint8_t *) &mail[7];
+
+		if (!bcm2711_fw_property(mail, 40) || (mail[4] & 0x80000000U) == 0 || mail[6] != 0) {
+			if (block == 0) {
+				IOLog("MiniIOMobileFramebuffer: screen: the firmware has no description of it (%#x, %#x)\n", mail[4], mail[6]);
+				return;
+			}
+			break;
+		}
+		if (block == 0) {
+			more = screen_first(&a, bytes);
+			if (more < 0) {
+				IOLog("MiniIOMobileFramebuffer: screen: its description is not one (%08x %08x)\n", mail[7], mail[8]);
+				return;
+			}
+		} else {
+			screen_more(&a, bytes);
+		}
+	}
+	IOLog("MiniIOMobileFramebuffer: screen: '%s', likes %ux%u at %u Hz best; 3840x2160 up to %u Hz%s; signals up to %u MHz%s: 4K at 60 Hz: "
+	    "%s\n", a.name, a.width, a.height, a.hz, a.uhd, a.half ? " (or with colours of half the size)" : "", a.mhz, a.hdr ? "; HDR" : "",
+	    screen_takes_4k60(&a) ? "yes" : "no");
+}
+
 /*
  * The Raspberry Pi: flipping by the firmware. The loader asked it for a framebuffer of several pages, one under the other
  * (a "virtual" framebuffer taller than the screen; /chosen/framebuffer-pages), of which the firmware shows one: the one at
@@ -1348,6 +1392,7 @@ IOMobileFramebuffer::flipStartFirmware(void)
 
 	OSSafeReleaseNULL(chosen);
 	hvsTell(vinfo.v_physaddr);
+	screenTell();
 	if (!gFlip || pages < 2 || vinfo.v_physaddr == 0) {
 		IOLog("MiniIOMobileFramebuffer: flipping: off (%s): frames are written into the page the screen shows\n", !gFlip ? "fb_flip=0" :
 		    pages < 2 ? "the framebuffer is one page" : "the framebuffer's physical address is not known");
@@ -1406,7 +1451,8 @@ IOMobileFramebuffer::flipStartFirmware(void)
  * in words, ended by a word of bit 31 alone. The firmware's (seen on a Pi 4, 12 December 2026: list 1, "4800d807 0
  * 4000fff0 04380780 040c0000 fd2f9000 fda91600 1e00") is unscaled ("unity", bit 15), of 8 words: its size in word 3,
  * the address of its pixels in word 5 (a bus address: the physical one below 1 GB with 0xc0000000 over it), the HVS's
- * context for it -- the address it fetches from as it goes -- in word 6, the pitch in word 7. Writing word 5 is what
+ * context for it -- the address it fetches from as it goes -- in word 6, the pitch in word 7. On a screen of another size
+ * than the framebuffer's (4K), the plane is scaled: its size there is word 3, and the rest a word later. Writing the address is what
  * Linux does for an asynchronous page flip (vc4_plane_async_set_fb): the HVS takes the new address as the next frame
  * starts. True: found, and the HVS is fetching the first page from it.
  */
@@ -1438,16 +1484,34 @@ IOMobileFramebuffer::hvsFind(void)
 			if (ctl0 == 0x80000000U || words == 0) {
 				break;
 			}
-			if (words >= 8 && fHvs[kListMemory + at + 5] == bus && (fHvs[kListMemory + at + 7] & 0xffff) == fRowBytes &&
-			    fHvs[kListMemory + at + 3] == (fPanelHeight << 16 | fPanelWidth)) {
+			/* (scaled: its size on the screen is a word of its own, and comes before) */
+			const bool scaled = (ctl0 & (1U << 15)) == 0;
+			const uint32_t address = kListMemory + at + 5 + scaled;
+
+			if (words >= 8U + scaled && fHvs[address] == bus && (fHvs[address + 2] & 0xffff) == fRowBytes &&
+			    fHvs[address - 2] == (fPanelHeight << 16 | fPanelWidth)) {
+				const uint32_t where = fHvs[kListMemory + at + 1], size = fHvs[kListMemory + at + 3], control = fHvs[kControl0 + 4 * ch];
+
+				fScreenWidth = control >> 16 & 0x1fff;
+				fScreenHeight = control & 0x1fff;
+				fPlace.x = where & 0x3fff;
+				fPlace.y = where >> 16 & 0xfff;
+				fPlace.w = size & 0x1fff;
+				fPlace.h = size >> 16 & 0x1fff;
+				IOLog("MiniIOMobileFramebuffer: HVS: the screen is %ux%u, the framebuffer on it at %u,%u, %ux%u\n", fScreenWidth,
+				    fScreenHeight, fPlace.x, fPlace.y, fPlace.w, fPlace.h);
+				if (fPlace.w == 0 || fPlace.h == 0 || fPlace.x + fPlace.w > fScreenWidth || fPlace.y + fPlace.h > fScreenHeight) {
+					break;
+				}
 				fHvsChannel = ch;
 				fHvsList = start;
 				fHvsPlane = kListMemory + at;
+				fHvsAddress = address;
 				fHvsCtl0 = ctl0;
 				fHvsShown = bus;
 				fHvsSince = mach_absolute_time();
 				IOLog("MiniIOMobileFramebuffer: HVS: the framebuffer is the plane at word %u of the list at %u (channel %u), control %#x, "
-				    "context %#x: frames are shown by its address word\n", at, start, ch, ctl0, fHvs[fHvsPlane + 6]);
+				    "context %#x: frames are shown by its address word\n", at, start, ch, ctl0, fHvs[fHvsAddress + 1]);
 				return true;
 			}
 			at += words;
@@ -1471,22 +1535,25 @@ IOMobileFramebuffer::hvsShow(uint64_t phys)
 	if (!fHvsOK) {
 		return false;
 	}
+	if (!fFilmOn && fHvsTakenSeen) {
+		filmLetGo();
+	}
 	const uint32_t ours = fFilmOn ? FILM_LISTS + 64 + fFilmSlot * HVS_LIST_WORDS : fHvsList;
-	if (fHvs[0x20 / 4 + fHvsChannel] != ours || fHvs[fHvsPlane] != fHvsCtl0 || fHvs[fHvsPlane + 5] != fHvsShown ||
+	if (fHvs[0x20 / 4 + fHvsChannel] != ours || fHvs[fHvsPlane] != fHvsCtl0 || fHvs[fHvsAddress] != fHvsShown ||
 	    phys + fFlipBytes > (1ULL << 30)) {
 		IOLog("MiniIOMobileFramebuffer: HVS: THE DISPLAY LIST CHANGED after %u flips (list %u, plane control %#x, address %#x; "
 		    "written %#x): the firmware shows the pages again, frames copied\n", fStatHvsFlips, fHvs[0x20 / 4 + fHvsChannel],
-		    fHvs[fHvsPlane], fHvs[fHvsPlane + 5], fHvsShown);
+		    fHvs[fHvsPlane], fHvs[fHvsAddress], fHvsShown);
 		fHvsOK = false;
 		fScanoutOK = false;
 		fFilmOK = fFilmOn = false;
 		return false;
 	}
 	__builtin_arm_dsb(0xf); /* (the frame in memory before the HVS is given it) */
-	fHvs[fHvsPlane + 5] = bus;
+	fHvs[fHvsAddress] = bus;
 	if (fFilmOn) {
 		/* (the film is over: the firmware's list again, its context cleared, by which the HVS is seen to have taken it) */
-		fHvs[fHvsPlane + 6] = 0;
+		fHvs[fHvsAddress + 1] = 0;
 		fHvs[(0x44 + 0x10 * fHvsChannel) / 4] &= ~(1u << 24);
 		__builtin_arm_dsb(0xf);
 		fHvs[0x20 / 4 + fHvsChannel] = fHvsList;
@@ -1522,7 +1589,7 @@ IOMobileFramebuffer::hvsTaken(void)
 		fHvsTakenSeen = true;
 		return true;
 	}
-	const uint32_t ctx = fHvs[fHvsPlane + 6] & 0x3fffffffU, at = fHvsShown & 0x3fffffffU;
+	const uint32_t ctx = fHvs[fHvsAddress + 1] & 0x3fffffffU, at = fHvsShown & 0x3fffffffU;
 	if (ctx > at && ctx < at + fFlipBytes) {
 		fStatHvsTaken++;
 		fHvsTakenSeen = true;
@@ -1534,16 +1601,18 @@ IOMobileFramebuffer::hvsTaken(void)
 /*
  * Films (gFilm). The memory their frames are copied into, below 1 GB and written through the write buffer (the HVS does
  * not see the processors' caches), made at the start: later there is no piece of that size there. Each holds a frame of
- * 1920x1080 in 10 bits; one that is larger is made half its size on the way (filmCopy). The filter's words go into the
+ * 1920x1080 in 10 bits, or on a screen of 4K one of 4096x2176; one that is larger is made half its size on the way (filmCopy). The filter's words go into the
  * list memory above everything the firmware has put there (its one list is at word 1636 of 4096).
  */
 void
 IOMobileFramebuffer::filmStart(void)
 {
 	uint32_t kernel[HVS_KERNEL_WORDS];
-	const uint32_t columns = (1920 + HVS_COLUMN_PIXELS - 1) / HVS_COLUMN_PIXELS;
 
-	fFilmBytes = round_page((size_t) columns * HVS_COLUMN_BYTES * (FILM_ROWS + FILM_ROWS / 2));
+	fFilmColumns = fScreenWidth > 1920 ? 4096 : 1920;
+	fFilmRows = fScreenWidth > 1920 ? 2 * FILM_ROWS : FILM_ROWS;
+	fFilmBytes = round_page((size_t) ((fFilmColumns + HVS_COLUMN_PIXELS - 1) / HVS_COLUMN_PIXELS) * HVS_COLUMN_BYTES *
+	    (fFilmRows + fFilmRows / 2));
 	for (unsigned i = 0; i < FILM_BUFFERS; i++) {
 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, fFilmBytes,
@@ -1623,6 +1692,7 @@ IOMobileFramebuffer::filmOf(const uint8_t * swap, MiniIOSurface ** surfaces, str
 	const struct minisurf_plane * luma = &s->planes[0], * chroma = &s->planes[1];
 
 	film->ten = format == FOURCC('x', '4', '2', '0') || format == FOURCC('x', 'f', '2', '0');
+	film->columns = false;
 	film->full = format == FOURCC('4', '2', '0', 'f') || format == FOURCC('x', 'f', '2', '0');
 	if (!film->ten && !film->full && format != FOURCC('4', '2', '0', 'v')) {
 		return false;
@@ -1662,11 +1732,12 @@ IOMobileFramebuffer::filmOf(const uint8_t * swap, MiniIOSurface ** surfaces, str
 	film->matrix = luma->height > 576 ? 1 : 0;
 	film->width = (uint32_t) crop[2];
 	film->height = (uint32_t) crop[3];
-	if (film->width > 1920 || film->height > FILM_ROWS) {
+	if (film->width > fFilmColumns || film->height > fFilmRows) {
 		film->width = film->width / 2 & ~1u;
 		film->height = film->height / 2 & ~1u;
 		film->ten = false;
 	}
+	hvs_film_place(film, fPanelWidth, fPanelHeight, &fPlace);
 	/* (the HVS makes a picture smaller to an eighth at most here: smaller ones are not films on a screen) */
 	return film->w * 8 >= film->width && film->h * 8 >= film->height;
 }
@@ -1750,13 +1821,60 @@ IOMobileFramebuffer::filmCopy(struct hvs_film * film, MiniIOSurface * video, con
 }
 
 /*
- * A list of the film's plane and the window server's FRAME (or NULL: none) over it, to the HVS from the next refresh on.
- * One of three lists' places, in turn: the HVS may still be reading the one before.
+ * The film's picture where its decoder left it, if the HVS can read it there: nothing is copied. *PICTURE: held, for as
+ * long as a list has it.
  */
 bool
-IOMobileFramebuffer::filmShow(const struct hvs_film * film, MiniIOSurface * frame, uint64_t address)
+IOMobileFramebuffer::filmDirect(struct hvs_film * film, MiniIOSurface * video, const int32_t * crop, MiniFilmFrame ** picture)
 {
-	const unsigned slot = fFilmOn ? (fFilmSlot + 1) % 3 : 0;
+	MiniFilmFrame * f = MiniIOSurfaceFilm(video);
+	const uint32_t across = f == NULL || f->bits == 8 ? 128 : 96;
+
+	*picture = NULL;
+	if (f == NULL) {
+		return false;
+	}
+	const uint32_t x = f->left + (uint32_t) crop[0], y = f->top + (uint32_t) crop[1];
+	const bool large = (uint32_t) crop[2] > fFilmColumns || (uint32_t) crop[3] > fFilmRows;
+
+	/* (a column is where the HVS can begin; and a picture that is made smaller has twice the lines to be read in time) */
+	if (f->physical + f->bytes > (1ULL << 30) || x % across != 0 || (y & 1) != 0 || (large && fFilmHalve) ||
+	    (uint32_t) crop[0] + (uint32_t) crop[2] > f->width || (uint32_t) crop[1] + (uint32_t) crop[3] > f->height) {
+		f->release();
+		return false;
+	}
+	film->ten = f->bits != 8;
+	film->columns = true;
+	film->width = (uint32_t) crop[2];
+	film->height = (uint32_t) crop[3];
+	film->luma = 0xc0000000U | (uint32_t) (f->physical + (uint64_t) (x / across) * f->column + y * 128);
+	film->chroma = film->luma - y * 128 + (f->rows + y / 2) * 128;
+	film->pitch = f->column / 128;
+	fStatFilmLarge += large;
+	fStatFilmDirect++;
+	fFilmSid = 0;                   /* (the copy at hand is not what is shown any more) */
+	*picture = f;
+	return true;
+}
+
+/* The HVS has the firmware's list again: pictures of the film before it are nobody's any more here */
+void
+IOMobileFramebuffer::filmLetGo(void)
+{
+	for (unsigned i = 0; i < 3; i++) {
+		OSSafeReleaseNULL(fFilmHeld[i]);
+	}
+}
+
+/*
+ * A list of the film's plane and the window server's FRAME (or NULL: none) over it, to the HVS from the next refresh on.
+ * One of three lists' places, in turn: the HVS may still be reading the one before. PICTURE: the decoder's memory the film
+ * is in, if it was not copied; held until this list's place is written again.
+ */
+bool
+IOMobileFramebuffer::filmShow(const struct hvs_film * film, MiniIOSurface * frame, uint64_t address, MiniFilmFrame * picture)
+{
+	const unsigned slot = (fFilmSlot + 1) % 3;
 	const uint32_t at = FILM_LISTS + 64 + slot * HVS_LIST_WORDS, now = fHvs[0x20 / 4 + fHvsChannel];
 	const uint32_t background = (0x44 + 0x10 * fHvsChannel) / 4;
 	const uint32_t copied = fFilmSid;
@@ -1776,11 +1894,19 @@ IOMobileFramebuffer::filmShow(const struct hvs_film * film, MiniIOSurface * fram
 		OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 		frameDone(held);
 	}
+	/* (what this place's old list showed has left the screen) */
+	OSSafeReleaseNULL(fFilmHeld[slot]);
+	if (picture != NULL) {
+		picture->retain();
+		fFilmHeld[slot] = picture;
+	}
 	words = hvs_film_plane(list, film, FILM_LISTS, 0);
 	last = 4 + (film->width != film->w || film->height != film->h);
 	if (held != NULL) {
 		last = words + 4;
-		words += hvs_frame_plane(list + words, 0xc0000000U | (uint32_t) address, fRowBytes, fPanelWidth, fPanelHeight);
+		last += fPlace.w != fPanelWidth || fPlace.h != fPanelHeight;
+		words += hvs_frame_plane(list + words, 0xc0000000U | (uint32_t) address, fRowBytes, fPanelWidth, fPanelHeight, &fPlace,
+		    FILM_LISTS, hvs_film_lines(film));
 	}
 	list[words++] = HVS_END;
 	for (unsigned i = 0; i < words; i++) {
@@ -1788,7 +1914,7 @@ IOMobileFramebuffer::filmShow(const struct hvs_film * film, MiniIOSurface * fram
 	}
 	if (!fFilmOn) {
 		/* (black where the film does not reach; and the HVS's clock as Linux keeps it for a list of more than one plane) */
-		uint32_t rate[9] = { sizeof(rate), 0, 0x00038002, 12, 8, 4 /* the core */, 500000000, 0, 0 };
+		uint32_t rate[9] = { sizeof(rate), 0, 0x00038002, 12, 8, 4 /* the core */, fScreenWidth > 1920 ? 550000000U : 500000000U, 0, 0 };
 
 		fHvs[background] = (fHvs[background] & ~0xffffffU) | 1u << 24;
 		if (fFilmsTold == 0 && !bcm2711_fw_property(rate, 9)) {
@@ -3046,7 +3172,7 @@ IOMobileFramebuffer::reportFrameTimes(void)
 		IOLog("MiniIOMobileFramebuffer: flipping: %u addresses written into the HVS's list (%u of them the one there already), %u seen "
 		    "fetched by it; the next frame waited for the one before %llu us on average, %u us at most; DISPSTAT %#x, the plane's "
 		    "context %#x\n", fStatHvsFlips, fStatHvsSame, fStatHvsTaken, fStatHvsWaits != 0 ? fStatHvsTakenUs / fStatHvsWaits : 0,
-		    fStatHvsTakenMostUs, fHvsOK ? fHvs[(0x48 + 0x10 * fHvsChannel) / 4] : 0, fHvsOK ? fHvs[fHvsPlane + 6] : 0);
+		    fStatHvsTakenMostUs, fHvsOK ? fHvs[(0x48 + 0x10 * fHvsChannel) / 4] : 0, fHvsOK ? fHvs[fHvsAddress + 1] : 0);
 		fStatHvsFlips = fStatHvsSame = fStatHvsTaken = fStatHvsTakenMostUs = fStatHvsWaits = 0;
 		fStatHvsTakenUs = 0;
 	}
@@ -3054,11 +3180,15 @@ IOMobileFramebuffer::reportFrameTimes(void)
 	if (fStatFilmFrames != 0) {
 		const uint32_t status = fHvs[1], starved = 1u << (9 + 8 * fHvsChannel);
 
-		IOLog("MiniIOMobileFramebuffer: films: %u frames with one shown by the HVS, %u pictures copied for it, %u us each, %u us at "
-		    "most%s\n", fStatFilmFrames, fStatFilmCopies, fStatFilmCopies != 0 ? fStatFilmUs / fStatFilmCopies : 0, fStatFilmMostUs,
+		if ((status & starved) != 0 && fStatFilmLarge != 0 && !fFilmHalve) {
+			fFilmHalve = true;
+			IOLog("MiniIOMobileFramebuffer: films: a picture larger than the screen comes too late to it: such are halved from now on\n");
+		}
+		IOLog("MiniIOMobileFramebuffer: films: %u frames with one shown by the HVS, %u of them from the decoder's own memory; %u "
+		    "pictures copied for it, %u us each, %u us at most%s\n", fStatFilmFrames, fStatFilmDirect, fStatFilmCopies, fStatFilmCopies != 0 ? fStatFilmUs / fStatFilmCopies : 0, fStatFilmMostUs,
 		    (status & starved) != 0 ? "; THE HVS CAME TOO LATE for the screen in it" : "");
 		fHvs[1] = starved;
-		fStatFilmFrames = fStatFilmCopies = fStatFilmUs = fStatFilmMostUs = 0;
+		fStatFilmFrames = fStatFilmCopies = fStatFilmUs = fStatFilmMostUs = fStatFilmDirect = fStatFilmLarge = 0;
 	}
 #endif
 	if (fStatGpuWaits != 0) {
@@ -3365,8 +3495,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			int32_t crop[4];
 			uint64_t address;
 
-			filmed = filmOf(swap, surfaces, &film, &video, crop, &frame, &address) && filmCopy(&film, video, crop) &&
-			    filmShow(&film, frame, address);
+			MiniFilmFrame * picture = NULL;
+
+			filmed = filmOf(swap, surfaces, &film, &video, crop, &frame, &address) &&
+			    (filmDirect(&film, video, crop, &picture) || filmCopy(&film, video, crop)) &&
+			    filmShow(&film, frame, address, picture);
+			OSSafeReleaseNULL(picture);
 		}
 #endif
 		if (fFlipCount != 0 && !filmed) {
@@ -3434,6 +3568,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
 		OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+		MiniIOSurfaceSyncForCPU(s);     /* (a picture still in the decoder's own memory) */
 		if (drawYUV(s, src, dst)) {
 			fOver = true;
 		}
