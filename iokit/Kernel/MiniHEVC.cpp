@@ -222,6 +222,8 @@ memoryFree(HEVCMemory * m)
 {
 	OSSafeReleaseNULL(m->memory);
 	if (m->aside) {
+		/* (nothing of it may be in the caches when a picture is decoded into it next) */
+		FlushPoC_DcacheRegion((vm_offset_t) m->at, m->size);
 		IOLockLock(gFramesLock);
 		asideGive((size_t) (m->physical - gAside.physical));
 		IOLockUnlock(gFramesLock);
@@ -246,6 +248,8 @@ asideStart(void)
 		if (gAside.memory != NULL) {
 			gAside.physical = gAside.memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
 			gAside.size = (size_t) mb << 20;
+			/* (its zeroes are in the caches still: written back later, they would land on a picture) */
+			FlushPoC_DcacheRegion((vm_offset_t) gAside.memory->getBytesNoCopy(), gAside.size);
 		}
 	}
 	hakios_tl("hevc: %zu MB put aside for films' pictures, at %#llx\n", gAside.size >> 20, gAside.physical);
