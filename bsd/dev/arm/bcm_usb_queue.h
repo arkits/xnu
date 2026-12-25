@@ -9,7 +9,7 @@
  * The order is kept, flushes (SYNCHRONIZE CACHE) included: what is on the stick is at every moment what would have been
  * there some time ago, so HFS's journal is worth as much as ever. A power cut loses the last writes, not the volume.
  *
- * boot-args: usbqueue=N, the queue's megabytes (0: none; 256 if not given); usbslow_us=N, for QEMU: each write to the
+ * boot-args: usbqueue=N, the queue's megabytes (0: none; 256 if not given); usbfair=0 (bcm_usb_root.h); usbslow_us=N, for QEMU: each write to the
  * stick takes that much longer.
  *
  * Locks: sd_lock (the stick), then uq_lock (the queue). An entry leaves the queue with both held, so a read that holds
@@ -41,7 +41,7 @@ static uint64_t uq_most;
 static bool uq_dead, uq_urgent;
 static uint64_t uq_read_at;             /* when the stick was last read */
 
-/* When the window server last showed a frame (MiniIOMobileFramebuffer). */
+/* When the window server last showed a frame (MiniIOMobileFramebuffer); tvpi_key_at (bcm_usb_kbd.h): the last key. */
 uint64_t tvpi_frame_at;
 
 static uint64_t
@@ -216,29 +216,33 @@ uq_drain(void)
 	lck_mtx_unlock(&uq_lock);
 }
 
-static bool
+/* 0: not now; 1: a good time, if nobody else wants the stick; 2: whatever happens. */
+static int
 uq_time_to_write(void)
 {
-	uint64_t now = uq_now(), used = uq_in - uq_out;
+	uint64_t now = uq_now(), used = uq_in - uq_out, active;
 	static bool full;
 
 	if (uq_urgent || uq_waiters != 0) {
-		return true;
+		return 2;
 	}
 	/* three quarters full: down to a half, whatever the screen does */
 	full = used > uq_size / (full ? 2 : 4) * (full ? 1 : 3) || uq_count > UQ_ENTRIES / (full ? 2 : 4) * (full ? 1 : 3);
 	if (full) {
-		return true;
+		return 2;
 	}
+	/* (a key: what it asks for may have to be read from the stick before there is a new frame) */
+	active = ux_fair ? MAX(tvpi_frame_at, tvpi_key_at) : tvpi_frame_at;
 	/* (sums, not differences: a frame or a read may be newer than now) */
-	return now > uq_ns(tvpi_frame_at) + UQ_STILL_NS &&
+	return now > uq_ns(active) + UQ_STILL_NS &&
 	       (now > uq_ns(uq_read_at) + UQ_QUIET_NS || now > uq_entry[uq_first].since + UQ_OLD_NS);
 }
 
 static void
 uq_thread(__unused void *arg, __unused wait_result_t wr)
 {
-	uint64_t told = 0, writes = 0;
+	uint64_t told = 0, writes = 0, gave_way = 0;
+	int when;
 
 	lck_mtx_lock(&uq_lock);
 	for (;;) {
@@ -251,10 +255,20 @@ uq_thread(__unused void *arg, __unused wait_result_t wr)
 			told = now;
 			writes = 0;
 		}
-		if (uq_count == 0 || uq_dead || ux_failed || !uq_time_to_write()) {
+		if (uq_count == 0 || uq_dead || ux_failed || (when = uq_time_to_write()) == 0) {
 			msleep(&uq_count, &uq_lock, PRIBIO, "usbqueue", &(struct timespec){ 0, 250 * NSEC_PER_MSEC });
+			gave_way = 0;
 			continue;
 		}
+		/* Reads and the keyboard first (ux_wanted), then this again: a read may have made it a bad time. If the
+		 * queue has to go, at most 100 ms of theirs between two writes. */
+		if (ux_fair && os_atomic_load(&ux_wanted, relaxed) != 0 &&
+		    (when == 1 || gave_way == 0 || now < gave_way + 100 * NSEC_PER_MSEC)) {
+			gave_way = gave_way != 0 ? gave_way : now;
+			msleep(&uq_thread, &uq_lock, PRIBIO, "usbqueue_way", &(struct timespec){ 0, NSEC_PER_MSEC });
+			continue;
+		}
+		gave_way = 0;
 
 		/* The oldest, with those after it that go on where it ends, on the disk and in memory. Only this thread
 		 * takes entries out, and nobody changes one: they can be read without the lock. */
@@ -315,6 +329,7 @@ uq_start(void)
 	thread_t thread;
 
 	(void)PE_parse_boot_argn("usbqueue", &mb, sizeof(mb));
+	(void)PE_parse_boot_argn("usbfair", &ux_fair, sizeof(ux_fair));
 	mb = MIN(mb, 1024);
 	if (mb == 0) {
 		return;

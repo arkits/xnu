@@ -540,17 +540,6 @@ sd_ensure_ready(void)
 	return ret;
 }
 
-/*
- * tvpi: what the stick is asked for, written down every ten seconds that it is asked for something: reads and writes,
- * their bytes and microseconds (each transfer waits for the stick, in the thread that asked), by size (< 16 KB, 64 KB,
- * 256 KB, more) and the longest. An app that takes seconds to open waits here, or not.
- */
-static struct {
-	uint64_t count[2], bytes[2], us[2], most[2], bySize[2][4];
-	uint64_t since;
-	uint64_t flushes, flush_us;     /* SYNCHRONIZE CACHE: the stick is as busy */
-} ux_stat;
-
 /* Who writes, and what: by the file's name (its volume's own structures: "-") and the program whose thread it is. */
 static struct ux_writer {
 	char file[28], who[20];
@@ -652,6 +641,10 @@ ux_note(bool read, uint32_t bytes, uint64_t us)
 			    ux_stat.bySize[r][0], ux_stat.bySize[r][1], ux_stat.bySize[r][2], ux_stat.bySize[r][3]);
 		}
 	}
+	if (ux_stat.turn_most > 20000 || ux_stat.key_most > 20000) {
+		printf("usbroot: %llu s: waited for their turn: a read %llu ms, a key %llu ms at most\n",
+		    (now - ux_stat.since) / 1000000, ux_stat.turn_most / 1000, ux_stat.key_most / 1000);
+	}
 	if (ux_stat.flushes != 0) {
 		printf("usbroot: %llu s: %llu flushes in %llu ms\n", (now - ux_stat.since) / 1000000, ux_stat.flushes,
 		    ux_stat.flush_us / 1000);
@@ -713,7 +706,9 @@ sd_strategy(buf_t bp)
 			all = uq_look(lba, count / SD_SECTOR, (uint8_t *)vaddr);
 			lck_mtx_unlock(&uq_lock);
 			if (!all) {
-				lck_mtx_lock(&sd_lock);
+				UX_LOCK_FIRST();
+				absolutetime_to_nanoseconds(mach_absolute_time() - began, &us);
+				ux_stat.turn_most = MAX(ux_stat.turn_most, us / 1000);
 				began = mach_absolute_time();
 				err = ux_xfer(true, lba, count / SD_SECTOR, vaddr);
 				uq_read_at = mach_absolute_time();

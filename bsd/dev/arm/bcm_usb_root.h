@@ -46,6 +46,34 @@ static bool ux_active, ux_failed;
 /* The keyboard's interrupt endpoint (0: none) and its last completion, taken off the event ring by whoever drains it. */
 static unsigned ux_kslot, ux_kdci, ux_kcode, ux_klen;
 static bool ux_kdone;
+static uint64_t ux_kat;         /* when that was */
+
+/*
+ * Who waits for the stick's lock (sd_lock) and goes before the queue's writes (bcm_usb_queue.h): reads and the keyboard.
+ * The mutex is not fair. The queue's thread, which gave it up and took it again at once, had it for as long as there
+ * was something to write: 34 s on the Pi, with the window server waiting for a shader, and no key got through.
+ * usbfair=0: as it was, to compare with.
+ */
+static uint32_t ux_wanted, ux_fair = 1;
+#define UX_LOCK_FIRST() do {                                    \
+	os_atomic_inc(&ux_wanted, relaxed);                     \
+	lck_mtx_lock(&sd_lock);                                 \
+	os_atomic_dec(&ux_wanted, relaxed);                     \
+} while (0)
+static void uk_deliver(void);
+static uint64_t tvpi_key_at;    /* the last report of the keyboard */
+
+/*
+ * tvpi: what the stick is asked for, written down every ten seconds that it is asked for something: reads and writes,
+ * their bytes and microseconds (each transfer waits for the stick, in the thread that asked), by size (< 16 KB, 64 KB,
+ * 256 KB, more) and the longest. An app that takes seconds to open waits here, or not.
+ */
+static struct {
+	uint64_t count[2], bytes[2], us[2], most[2], bySize[2][4];
+	uint64_t since;
+	uint64_t flushes, flush_us;     /* SYNCHRONIZE CACHE: the stick is as busy */
+	uint64_t turn_most, key_most;   /* the longest a read waited for sd_lock, and a key for someone to take it */
+} ux_stat;
 
 static uint64_t
 ux_pa(const void *p)
@@ -271,6 +299,7 @@ ux_event_async(uint32_t status, uint32_t flags, unsigned waiting_slot)
 	}
 	if (type == 32 && ux_kslot && slot == ux_kslot && ((flags >> 16) & 31) == ux_kdci) {
 		ux_kdone = true;
+		ux_kat = mach_absolute_time();
 		ux_kcode = status >> 24;
 		ux_klen = status & 0xffffff;
 		return true;
@@ -294,6 +323,9 @@ ux_wait_event(unsigned slot, unsigned target, bool fatal, unsigned *slot_out)
 			continue;
 		}
 		if (ux_event_async(status, flags, slot)) {
+			if (ux_kdone && ux_fair) {
+				uk_deliver();   /* (the stick may take a second over a write) */
+			}
 			continue;
 		}
 		uint32_t code = status >> 24, type = (flags >> 10) & 63;

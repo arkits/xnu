@@ -614,6 +614,43 @@ uk_tell(const uint32_t *now, unsigned n)
 	return true;
 }
 
+/* Under sd_lock: the report that has come, and the next request. False: it says nothing of keys. */
+static bool
+uk_take(uint8_t boot[8])
+{
+	unsigned len = uk_mps > ux_klen ? uk_mps - ux_klen : 0;
+	uint8_t r[sizeof(ux.kreport)];
+	uint64_t ns;
+
+	ux_kdone = false;
+	tvpi_key_at = mach_absolute_time();
+	absolutetime_to_nanoseconds(tvpi_key_at - ux_kat, &ns);
+	ux_stat.key_most = MAX(ux_stat.key_most, ns / 1000);
+	ux_sync(ux.kreport, sizeof(ux.kreport));
+	memcpy(r, ux.kreport, sizeof(r));
+	uk_arm();
+	return uh_report(&uk_layout, &uk_hstate, r, MIN(len, (unsigned)sizeof(r)), boot);
+}
+
+/*
+ * Under sd_lock, from inside a wait for the stick: a key goes to tvOS at once. What is not for tvOS (the console's
+ * keys, a keyboard that stopped) stays for the keyboard's thread.
+ */
+static void
+uk_deliver(void)
+{
+	uint8_t boot[8];
+	uint32_t down[18];
+
+	if ((ux_kcode != 1 && ux_kcode != 13) || !tvpi_hid_event(0, false)) {
+		return;
+	}
+	if (uk_take(boot) && uk_tell(down, uh_down(&uk_hstate, down))) {
+		uk_rep_usage = 0;
+		memcpy(uk_prev, boot + 2, sizeof(uk_prev));
+	}
+}
+
 /* Under sd_lock: take a finished report, if any, and send the next request. */
 static unsigned
 uk_poll(char *out, unsigned room)
@@ -627,8 +664,8 @@ uk_poll(char *out, unsigned room)
 	if (!ux_kdone) {
 		return 0;
 	}
-	ux_kdone = false;
 	if (ux_kcode != 1 && ux_kcode != 13) {
+		ux_kdone = false;
 		UK_LOG("keyboard stopped (completion code %u)\n", ux_kcode);
 		uk_disable(&uk_kbd);
 		if (uk_kbd_hubport) {
@@ -638,12 +675,8 @@ uk_poll(char *out, unsigned room)
 		}
 		return 0;
 	}
-	unsigned len = uk_mps > ux_klen ? uk_mps - ux_klen : 0;
-	uint8_t r[sizeof(ux.kreport)], boot[8];
-	ux_sync(ux.kreport, sizeof(ux.kreport));
-	memcpy(r, ux.kreport, sizeof(r));
-	uk_arm();
-	if (!uh_report(&uk_layout, &uk_hstate, r, MIN(len, (unsigned)sizeof(r)), boot)) {
+	uint8_t boot[8];
+	if (!uk_take(boot)) {
 		return 0;
 	}
 	uint32_t down[18];
@@ -834,7 +867,7 @@ uk_thread(__unused void *arg, __unused wait_result_t wr)
 	for (;;) {
 		char keys[64];
 		unsigned n = 0;
-		lck_mtx_lock(&sd_lock);
+		UX_LOCK_FIRST();
 		if (ux_active && !ux_failed) {
 			uint64_t now = mach_absolute_time();
 			if (ux_kslot) {
